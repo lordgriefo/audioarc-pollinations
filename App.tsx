@@ -68,6 +68,7 @@ import { BeatSceneSegmentationModal } from './BeatSceneSegmentationModal';
 import { buildMasterProductionNotesPDF, exportMasterProductionNotesPDF } from './masterProductionNotesPdf';
 import { ShotLogView } from './ShotLogView';
 import { AppliedColorGradeMeta } from './colorGradingEngine';
+import WhisperTranscriptionModal from './WhisperTranscriptionModal';
 import { 
   generateClientSideBeats 
 } from './clientAudioIntelligence';
@@ -859,6 +860,7 @@ export const App: React.FC = () => {
   const [showFloatingAnimatic, setShowFloatingAnimatic] = useState<boolean>(false);
 
   // UI Toggles
+  const [showWhisperModal, setShowWhisperModal] = useState<boolean>(false);
   const [showScriptModal, setShowScriptModal] = useState<boolean>(false);
   const [generatedScript, setGeneratedScript] = useState<string>('');
   const [scriptLoading, setScriptLoading] = useState<boolean>(false);
@@ -7311,6 +7313,13 @@ ${JSON.stringify(simplifiedBatch, null, 2)}
                             >
                                 <Upload size={12}/> Import File
                             </button>
+                            <button 
+                                onClick={() => setShowWhisperModal(true)} 
+                                className="px-2 py-1 text-[11px] font-medium bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/30 rounded flex items-center gap-1 transition-colors shadow-sm"
+                                title="Transcribe lyrics from audio using AI Whisper (Free In-Browser or Cloud)"
+                            >
+                                <Mic size={12}/> Transcribe (Whisper)
+                            </button>
                             {hasLrcOrSrtTimestamps && (
                                 <button 
                                     onClick={handleSyncStoryboardFromLrc}
@@ -7358,6 +7367,14 @@ Example:
                             <div className="flex items-center gap-3">
                                 <div className="w-8 h-8 rounded-full bg-green-900/30 flex items-center justify-center text-green-400 border border-green-500/30"> <Volume2 size={14}/> </div>
                                 <div className="flex-1 min-w-0"> <div className="text-xs text-white font-medium truncate">{audioFileName}</div> </div>
+                                <button
+                                    type="button"
+                                    onClick={() => setShowWhisperModal(true)}
+                                    className="px-2.5 py-1 text-[11px] font-semibold bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/30 rounded-lg flex items-center gap-1.5 transition-colors shrink-0 shadow-sm"
+                                    title="Transcribe lyrics from this track using Whisper AI"
+                                >
+                                    <Mic size={12}/> Transcribe Lyrics
+                                </button>
                             </div>
                             {/* Interactive Waveform & Scene Boundary Editor */}
                             <WaveformBoundaryEditor
@@ -11162,6 +11179,19 @@ Example:
         audioDuration={audioDuration}
         detectedPeaks={detectedBeatDrops}
         onApplySegmentation={handleApplyBeatSegmentation}
+      />
+
+      <WhisperTranscriptionModal
+        isOpen={showWhisperModal}
+        onClose={() => setShowWhisperModal(false)}
+        activeAudioFile={audioFile}
+        activeAudioUrl={audioUrl}
+        activeAudioFileName={audioFileName}
+        onApplyLyrics={(transcribedLyrics) => {
+          setLyrics(transcribedLyrics);
+          localStorage.setItem('audioarc_lyrics', transcribedLyrics);
+          triggerToast('Transcribed lyrics applied to script & lyrics!', { type: 'success' });
+        }}
       />
 
       {showAnimaticModal && (
