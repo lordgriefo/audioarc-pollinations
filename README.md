@@ -7,6 +7,7 @@
 > Transform audio tracks, lyrics, and creative visions into fully synchronized, shot-by-shot cinematic storyboards and multi-track animatics — powered out-of-the-box by **Pollinations.ai** with zero API keys required.
 
 ## 🌸 Pollinations.ai Native Integration
+* **🚀 Kaggle Free Super-GPU Video Studio (NEW!)**: Export a pre-loaded Jupyter Notebook (`.ipynb`) straight from AudioArc (or grab [`kaggle/AudioArc_Kaggle_Video_Studio.ipynb`](kaggle/AudioArc_Kaggle_Video_Studio.ipynb)) to render real AI video clips & a stitched Master MP4 on **Kaggle's FREE 30 hrs/week NVIDIA T4 x2 / P100 GPUs** using **LTX-Video 0.9.5**, **LTX-Video Classic**, **Wan 2.1 1.3B**, **CogVideoX-2B**, **AnimateDiff SD1.5**, **ZeroScope v2**, and **SVD-XT (I2V)**.
 * **Zero Setup Text AI**: Powered by `gen.pollinations.ai/v1` and `text.pollinations.ai` for generating scene shotlists, visual prompts, and cinematic scripts.
 * **Instant Free Storyboard Images**: Uses `image.pollinations.ai` to synthesize 1280x720 cinematic 16:9 storyboard keyframes for every scene.
 * **No API Key Required**: Enjoy uninhibited prompt generation and storyboard art right away, with optional API key support for elevated throughput.
