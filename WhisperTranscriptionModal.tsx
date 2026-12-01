@@ -1,13 +1,14 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { 
   X, Mic, Sparkles, Check, AlertCircle, 
-  Loader2, Music, Copy, Download, Sliders, Globe, ShieldCheck, Zap
+  Loader2, Music, Copy, Download, Sliders, Globe, ShieldCheck, Zap, ExternalLink, Key
 } from 'lucide-react';
 import { 
   transcribeInBrowserWhisper, 
   transcribeCloudWhisper, 
   TranscriptionResult, 
-  TranscriptionProgress 
+  TranscriptionProgress,
+  WhisperApiError
 } from './whisperTranscriptionService';
 
 interface WhisperTranscriptionModalProps {
@@ -44,6 +45,7 @@ export const WhisperTranscriptionModal: React.FC<WhisperTranscriptionModalProps>
   const [isTranscribing, setIsTranscribing] = useState<boolean>(false);
   const [progressState, setProgressState] = useState<TranscriptionProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [errorFixUrl, setErrorFixUrl] = useState<string | null>(null);
   const [result, setResult] = useState<TranscriptionResult | null>(null);
   const [editedText, setEditedText] = useState<string>('');
   const [copied, setCopied] = useState<boolean>(false);
@@ -56,6 +58,19 @@ export const WhisperTranscriptionModal: React.FC<WhisperTranscriptionModalProps>
       setSourceMode('file');
     }
   }, [activeAudioFile, activeAudioUrl]);
+
+  // Refresh saved Pollinations / Whisper key whenever modal opens
+  useEffect(() => {
+    if (isOpen) {
+      const latestKey =
+        localStorage.getItem('audioarc_pollinations_key') ||
+        localStorage.getItem('audioarc_whisper_key') ||
+        '';
+      if (latestKey && !cloudApiKey) {
+        setCloudApiKey(latestKey);
+      }
+    }
+  }, [isOpen]);
 
   // Save cloud key
   useEffect(() => {
@@ -90,9 +105,11 @@ export const WhisperTranscriptionModal: React.FC<WhisperTranscriptionModalProps>
     }
   };
 
-  const handleStartTranscription = async () => {
+  const handleStartTranscription = async (overrideEngine?: 'browser' | 'cloud') => {
+    const activeEngine = overrideEngine || engine;
     try {
       setError(null);
+      setErrorFixUrl(null);
       setResult(null);
       setIsTranscribing(true);
       setProgressState({
@@ -104,7 +121,7 @@ export const WhisperTranscriptionModal: React.FC<WhisperTranscriptionModalProps>
       const audioBlob = await getAudioSourceBlob();
 
       let res: TranscriptionResult;
-      if (engine === 'browser') {
+      if (activeEngine === 'browser') {
         res = await transcribeInBrowserWhisper(
           audioBlob,
           { modelId: browserModel, language },
@@ -129,6 +146,11 @@ export const WhisperTranscriptionModal: React.FC<WhisperTranscriptionModalProps>
     } catch (err: any) {
       console.error('Transcription error:', err);
       setError(err?.message || 'Failed to transcribe audio. Please verify format and try again.');
+      if (err instanceof WhisperApiError && err.fixUrl) {
+        setErrorFixUrl(err.fixUrl);
+      } else if (err?.fixUrl && typeof err.fixUrl === 'string') {
+        setErrorFixUrl(err.fixUrl);
+      }
     } finally {
       setIsTranscribing(false);
     }
@@ -438,11 +460,40 @@ export const WhisperTranscriptionModal: React.FC<WhisperTranscriptionModalProps>
 
           {/* Error Message */}
           {error && (
-            <div className="p-3 bg-red-950/30 border border-red-500/30 rounded-xl text-xs text-red-300 flex items-start gap-2">
+            <div className="p-3.5 bg-red-950/35 border border-red-500/40 rounded-xl text-xs text-red-200 flex items-start gap-2.5">
               <AlertCircle size={16} className="text-red-400 shrink-0 mt-0.5" />
-              <div className="space-y-1">
-                <span className="font-bold">Transcription Failed</span>
-                <p className="text-gray-300">{error}</p>
+              <div className="space-y-2 flex-1 min-w-0">
+                <div className="font-bold text-red-300">
+                  {errorFixUrl ? 'Pollinations Audio Permission Needed' : 'Transcription Failed'}
+                </div>
+                <p className="text-gray-200 break-words leading-relaxed">{error}</p>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {errorFixUrl && (
+                    <a
+                      href={errorFixUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gradient-to-r from-pink-600 to-purple-600 hover:from-pink-500 hover:to-purple-500 text-white font-bold text-xs transition-all shadow-sm"
+                    >
+                      <Key size={12} />
+                      <span>Unlock Audio Permission on Pollinations</span>
+                      <ExternalLink size={11} />
+                    </a>
+                  )}
+                  {engine === 'cloud' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEngine('browser');
+                        handleStartTranscription('browser');
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/40 text-emerald-200 border border-emerald-500/40 font-bold text-xs transition-colors"
+                    >
+                      <ShieldCheck size={12} />
+                      <span>Run Free In-Browser Whisper Instead</span>
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -499,7 +550,7 @@ export const WhisperTranscriptionModal: React.FC<WhisperTranscriptionModalProps>
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={handleStartTranscription}
+              onClick={() => handleStartTranscription()}
               disabled={isTranscribing}
               className="px-4 py-2 text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl flex items-center gap-1.5 shadow-lg shadow-emerald-950/40 disabled:opacity-50 transition-all"
             >

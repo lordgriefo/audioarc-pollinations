@@ -132,7 +132,7 @@ const PolliConnectWrapper: React.FC<{
     el.className = 'dark';
     el.setAttribute('budget', '10');
     el.setAttribute('expiry', '7');
-    el.setAttribute('models', 'text,image');
+    el.setAttribute('models', 'text,image,audio');
     el.setAttribute('permissions', 'profile,usage');
     el.style.setProperty('--polli-color-text-strong', '#ffffff');
     el.style.setProperty('--polli-color-bg', 'rgba(236, 72, 153, 0.2)');

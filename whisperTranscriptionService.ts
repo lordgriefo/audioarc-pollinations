@@ -6,6 +6,20 @@
  *  2. Cloud Whisper via Pollinations / Groq / OpenAI compatible endpoints (/v1/audio/transcriptions)
  */
 
+export class WhisperApiError extends Error {
+  status?: number;
+  code?: string;
+  fixUrl?: string;
+
+  constructor(message: string, opts?: { status?: number; code?: string; fixUrl?: string }) {
+    super(message);
+    this.name = 'WhisperApiError';
+    this.status = opts?.status;
+    this.code = opts?.code;
+    this.fixUrl = opts?.fixUrl;
+  }
+}
+
 export interface WhisperChunk {
   text: string;
   timestamp: [number, number | null];
@@ -247,7 +261,31 @@ export async function transcribeCloudWhisper(
 
   if (!response.ok) {
     const errorText = await response.text();
-    throw new Error(`Cloud Whisper API Error (${response.status}): ${errorText || response.statusText}`);
+    let friendlyMessage = `Cloud Whisper API Error (${response.status}): ${errorText || response.statusText}`;
+    let fixUrl: string | undefined;
+    let code: string | undefined;
+
+    try {
+      const parsed = JSON.parse(errorText);
+      const errObj = parsed?.error || parsed;
+      if (errObj?.message) {
+        friendlyMessage = String(errObj.message);
+      }
+      if (errObj?.fixUrl && typeof errObj.fixUrl === 'string') {
+        fixUrl = errObj.fixUrl;
+      }
+      if (errObj?.code) {
+        code = String(errObj.code);
+      }
+    } catch {
+      // Non-JSON error body; keep raw text
+    }
+
+    throw new WhisperApiError(friendlyMessage, {
+      status: response.status,
+      code,
+      fixUrl,
+    });
   }
 
   const json = await response.json();
