@@ -32,13 +32,14 @@ export const WhisperTranscriptionModal: React.FC<WhisperTranscriptionModalProps>
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [engine, setEngine] = useState<'browser' | 'cloud'>('browser');
-  const [browserModel, setBrowserModel] = useState<string>('Xenova/whisper-tiny.en');
+  const [engine, setEngine] = useState<'browser' | 'cloud'>('cloud');
+  const [browserModel, setBrowserModel] = useState<string>('Xenova/whisper-base.en');
+  const [vocalFocus, setVocalFocus] = useState<boolean>(true);
   const [cloudEndpoint, setCloudEndpoint] = useState<string>('https://gen.pollinations.ai/v1/audio/transcriptions');
   const [cloudApiKey, setCloudApiKey] = useState<string>(() => {
-    return localStorage.getItem('audioarc_whisper_key') || localStorage.getItem('audioarc_pollinations_key') || '';
+    return localStorage.getItem('audioarc_pollinations_key') || localStorage.getItem('audioarc_whisper_key') || '';
   });
-  const [cloudModel, setCloudModel] = useState<string>('openai/whisper-large-v3-turbo');
+  const [cloudModel, setCloudModel] = useState<string>('openai/whisper-large-v3');
   const [outputFormat, setOutputFormat] = useState<'lrc' | 'plain'>('lrc');
   const [language, setLanguage] = useState<string>('en');
 
@@ -124,7 +125,7 @@ export const WhisperTranscriptionModal: React.FC<WhisperTranscriptionModalProps>
       if (activeEngine === 'browser') {
         res = await transcribeInBrowserWhisper(
           audioBlob,
-          { modelId: browserModel, language },
+          { modelId: browserModel, language, vocalFocus },
           (p) => setProgressState(p)
         );
       } else {
@@ -282,29 +283,6 @@ export const WhisperTranscriptionModal: React.FC<WhisperTranscriptionModalProps>
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
-                onClick={() => setEngine('browser')}
-                className={`p-3 rounded-xl border text-left flex flex-col gap-1 transition-all ${
-                  engine === 'browser'
-                    ? 'border-emerald-500/50 bg-emerald-950/20 text-white'
-                    : 'border-white/10 bg-black/40 text-gray-400 hover:border-white/20'
-                }`}
-              >
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-1.5">
-                    <ShieldCheck size={14} className="text-emerald-400" />
-                    <span className="text-xs font-semibold">In-Browser Whisper</span>
-                  </div>
-                  <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">
-                    FREE / OFFLINE
-                  </span>
-                </div>
-                <span className="text-[11px] text-gray-400">
-                  Runs 100% locally with WASM / WebGPU. No API keys or server required.
-                </span>
-              </button>
-
-              <button
-                type="button"
                 onClick={() => setEngine('cloud')}
                 className={`p-3 rounded-xl border text-left flex flex-col gap-1 transition-all ${
                   engine === 'cloud'
@@ -318,28 +296,63 @@ export const WhisperTranscriptionModal: React.FC<WhisperTranscriptionModalProps>
                     <span className="text-xs font-semibold">Cloud Whisper</span>
                   </div>
                   <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300">
-                    POLLINATIONS / GROQ
+                    BEST FOR SONGS
                   </span>
                 </div>
                 <span className="text-[11px] text-gray-400">
-                  Instant cloud GPU transcription with whisper-large-v3-turbo.
+                  Full 1.5B Whisper Large v3 on Pollinations (free tier) — hears singing over loud instruments!
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setEngine('browser')}
+                className={`p-3 rounded-xl border text-left flex flex-col gap-1 transition-all ${
+                  engine === 'browser'
+                    ? 'border-emerald-500/50 bg-emerald-950/20 text-white'
+                    : 'border-white/10 bg-black/40 text-gray-400 hover:border-white/20'
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5">
+                    <ShieldCheck size={14} className="text-emerald-400" />
+                    <span className="text-xs font-semibold">In-Browser Whisper</span>
+                  </div>
+                  <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">
+                    OFFLINE / VOICE
+                  </span>
+                </div>
+                <span className="text-[11px] text-gray-400">
+                  100% local WASM with vocal EQ &amp; anti-loop chunking. Best for vocals/voiceovers.
                 </span>
               </button>
             </div>
 
             {/* In-Browser Settings */}
             {engine === 'browser' && (
-              <div className="p-3 bg-black/40 border border-white/5 rounded-xl flex items-center justify-between gap-3 text-xs">
-                <span className="text-gray-400">Local Model Size:</span>
-                <select
-                  value={browserModel}
-                  onChange={(e) => setBrowserModel(e.target.value)}
-                  className="bg-[#1a1a20] border border-white/10 rounded-lg px-2.5 py-1 text-xs text-white outline-none focus:border-emerald-500"
-                >
-                  <option value="Xenova/whisper-tiny.en">Whisper Tiny (English, ~39MB - Fastest)</option>
-                  <option value="Xenova/whisper-tiny">Whisper Tiny (Multilingual, ~39MB)</option>
-                  <option value="Xenova/whisper-base">Whisper Base (Multilingual, ~74MB - High Accuracy)</option>
-                </select>
+              <div className="p-3 bg-black/40 border border-white/5 rounded-xl space-y-2.5 text-xs">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-gray-400">Local Model Size:</span>
+                  <select
+                    value={browserModel}
+                    onChange={(e) => setBrowserModel(e.target.value)}
+                    className="bg-[#1a1a20] border border-white/10 rounded-lg px-2.5 py-1 text-xs text-white outline-none focus:border-emerald-500"
+                  >
+                    <option value="Xenova/whisper-small.en">Whisper Small (English, ~150MB — Best Local Lyrics)</option>
+                    <option value="Xenova/whisper-base.en">Whisper Base (English, ~74MB — Balanced)</option>
+                    <option value="Xenova/whisper-base">Whisper Base (Multilingual, ~74MB)</option>
+                    <option value="Xenova/whisper-tiny.en">Whisper Tiny (English, ~39MB — Speech/Voice Only)</option>
+                  </select>
+                </div>
+                <label className="flex items-center gap-2 text-[11px] text-emerald-300/90 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={vocalFocus}
+                    onChange={(e) => setVocalFocus(e.target.checked)}
+                    className="accent-emerald-500 rounded"
+                  />
+                  <span>Vocal-Focus EQ (cuts sub-bass/kick &amp; boosts 2.2kHz vocals to stop [MUSIC] loops)</span>
+                </label>
               </div>
             )}
 
@@ -363,8 +376,12 @@ export const WhisperTranscriptionModal: React.FC<WhisperTranscriptionModalProps>
                     onChange={(e) => setCloudModel(e.target.value)}
                     className="flex-1 bg-[#1a1a20] border border-white/10 rounded px-2 py-1 text-xs text-white"
                   >
-                    <option value="openai/whisper-large-v3-turbo">openai/whisper-large-v3-turbo (Pollinations / Groq)</option>
-                    <option value="openai/whisper-large-v3">openai/whisper-large-v3</option>
+                    <option value="openai/whisper-large-v3">openai/whisper-large-v3 (Pollinations FREE — Best for Songs!)</option>
+                    <option value="microsoft/mai-transcribe-2">microsoft/mai-transcribe-2 (Pollinations FREE — Timestamped)</option>
+                    <option value="openai/gpt-transcribe">openai/gpt-transcribe (Pollinations FREE)</option>
+                    <option value="community/Catniti/whisper-large-v3-turbo">community/Catniti/whisper-large-v3-turbo (Community FREE)</option>
+                    <option value="openai/whisper-large-v3-turbo">openai/whisper-large-v3-turbo (Paid Pollen / Groq)</option>
+                    <option value="elevenlabs/scribe-v3">elevenlabs/scribe-v3 (Paid Pollen — Speaker Labels)</option>
                     <option value="whisper-1">whisper-1 (OpenAI)</option>
                   </select>
                 </div>
