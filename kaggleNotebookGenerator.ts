@@ -163,6 +163,7 @@ export interface KaggleSceneInput {
   videoPrompt: string;
   soraPrompt: string;
   imageFilename?: string;
+  motionContinuation?: boolean;
 }
 
 export interface KaggleNotebookOptions {

@@ -71,6 +71,7 @@ import { AppliedColorGradeMeta } from './colorGradingEngine';
 import WhisperTranscriptionModal from './WhisperTranscriptionModal';
 import { KaggleStudioModal, KaggleRenderPackConfig } from './KaggleStudioModal';
 import { buildKaggleNotebookJson, getKaggleGuideText, KaggleSceneInput } from './kaggleNotebookGenerator';
+import { I2VMotionEnhancer } from './I2VMotionEnhancer';
 import { 
   generateClientSideBeats 
 } from './clientAudioIntelligence';
@@ -192,6 +193,9 @@ export interface ScenePrompt {
   isVoiceoverEnabled?: boolean;
   voiceoverText?: string;
   appliedColorGrade?: AppliedColorGradeMeta;
+  motionContinuation?: boolean;
+  i2vMotionPrompt?: string;
+  previousMotionPrompt?: string;
 }
 
 interface HistoryItem {
@@ -5543,9 +5547,10 @@ Output ONLY valid JSON with keys:
       transitionIn: s.transitionIn || 'cut',
       transitionOut: s.transitionOut || 'cut',
       imagePrompt: s.imagePrompt || '',
-      videoPrompt: s.videoPrompts?.[1] || s.videoPrompts?.[0] || s.soraPrompt || s.imagePrompt || '',
-      soraPrompt: s.soraPrompt || s.videoPrompts?.[0] || s.imagePrompt || '',
+      videoPrompt: s.i2vMotionPrompt || s.videoPrompts?.[1] || s.videoPrompts?.[0] || s.soraPrompt || s.imagePrompt || '',
+      soraPrompt: s.i2vMotionPrompt || s.soraPrompt || s.videoPrompts?.[0] || s.imagePrompt || '',
       imageFilename: s.imageFilename || `scene_${String(idx + 1).padStart(2, '0')}.png`,
+      motionContinuation: Boolean(s.motionContinuation),
     }));
   }, [storyboard]);
 
@@ -8844,6 +8849,28 @@ Example:
                                                     </div>
                                                     <textarea value={scene.imagePrompt} onChange={(e) => { const newSb = [...storyboard]; newSb[idx].imagePrompt = e.target.value; setStoryboard(newSb); }} onFocus={handleInputFocus} onBlur={handleInputBlur} className="w-full bg-black/40 border border-white/10 rounded p-2 text-xs text-gray-300 h-24 resize-y outline-none focus:border-white/30 custom-scrollbar" />
                                                 </div>
+                                                <I2VMotionEnhancer
+                                                    scene={scene}
+                                                    previousScene={idx > 0 ? storyboard[idx - 1] : null}
+                                                    sceneIndex={idx}
+                                                    pollinationsApiKey={pollinationsApiKey}
+                                                    pollinationsUrl={pollinationsUrl}
+                                                    onUpdateScene={(patch) => {
+                                                        setStoryboard((prev) => {
+                                                            if (!prev) return null;
+                                                            const next = [...prev];
+                                                            next[idx] = { ...next[idx], ...patch };
+                                                            return next;
+                                                        });
+                                                    }}
+                                                    onOpenSettings={() => { setShowSettings(true); setSettingsTab('config'); }}
+                                                    onNotify={(msg) => {
+                                                        setNotification(msg);
+                                                        setTimeout(() => setNotification(null), 3500);
+                                                    }}
+                                                    onInputFocus={handleInputFocus}
+                                                    onInputBlur={handleInputBlur}
+                                                />
                                                 {['Subtle', 'Dynamic', 'Stylistic'].map((type, vIdx) => (
                                                     <div key={type} className="relative group/input remix-menu-container">
                                                          <div className="flex items-center gap-2 mb-1">
