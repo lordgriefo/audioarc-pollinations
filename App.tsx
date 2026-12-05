@@ -73,7 +73,8 @@ import { KaggleStudioModal, KaggleRenderPackConfig } from './KaggleStudioModal';
 import { buildKaggleNotebookJson, getKaggleGuideText, KaggleSceneInput } from './kaggleNotebookGenerator';
 import { I2VMotionEnhancer } from './I2VMotionEnhancer';
 import { 
-  generateClientSideBeats 
+  generateClientSideBeats,
+  ensureTimedBeatsForDuration
 } from './clientAudioIntelligence';
 interface ErrorBoundaryProps {
   children: React.ReactNode;
@@ -301,6 +302,31 @@ const normalizeKeys = (obj: any): any => {
   return obj;
 };
 
+const unwrapJsonArrayCandidate = (parsed: any): any[] | null => {
+    if (Array.isArray(parsed)) return parsed;
+    if (parsed && typeof parsed === 'object') {
+        const wrapperKeys = ['scenes', 'beats', 'items', 'storyboard', 'shots', 'batch', 'segments', 'data', 'results'];
+        for (const key of wrapperKeys) {
+            if (Array.isArray(parsed[key])) {
+                return parsed[key];
+            }
+        }
+        const looksLikeSingleScene =
+            'imagePrompt' in parsed || 'image_prompt' in parsed ||
+            'soraPrompt' in parsed || 'sora_prompt' in parsed ||
+            'lyric' in parsed || 'beat' in parsed || 'description' in parsed;
+        if (!looksLikeSingleScene) {
+            for (const value of Object.values(parsed)) {
+                if (Array.isArray(value) && value.length > 0 && typeof value[0] === 'object') {
+                    return value;
+                }
+            }
+        }
+        return [parsed];
+    }
+    return null;
+};
+
 const cleanJSON = (text: string): string => {
     if (!text) return "[]";
     const jsonMatch = text.match(/```(json)?\s*([\s\S]*?)\s*```/);
@@ -316,26 +342,16 @@ const cleanJSON = (text: string): string => {
 
     try {
         const parsed = JSON.parse(extractedJson);
-        if (Array.isArray(parsed)) {
-            return extractedJson;
-        }
-        if (typeof parsed === 'object' && parsed !== null) {
-            return `[${extractedJson}]`;
-        }
-        return "[]";
+        const unwrapped = unwrapJsonArrayCandidate(parsed);
+        return unwrapped ? JSON.stringify(unwrapped) : "[]";
     } catch (e) {
         const lastBracket = Math.max(extractedJson.lastIndexOf(']'), extractedJson.lastIndexOf('}'));
         if (lastBracket > -1) {
             let fixedJson = extractedJson.substring(0, lastBracket + 1);
             try {
                 const parsed = JSON.parse(fixedJson);
-                if (Array.isArray(parsed)) {
-                    return fixedJson;
-                }
-                 if (typeof parsed === 'object' && parsed !== null) {
-                    return `[${fixedJson}]`;
-                }
-                return "[]";
+                const unwrapped = unwrapJsonArrayCandidate(parsed);
+                return unwrapped ? JSON.stringify(unwrapped) : "[]";
             } catch (e2) {
                 console.error("Failed to parse JSON after repair attempt:", e2, {original: text});
                 return "[]";
@@ -930,9 +946,11 @@ export const App: React.FC = () => {
   const [googleFlowFormat, setGoogleFlowFormat] = useState<'all' | 'image' | 'video'>('all');
 
   const [influenceSearch, setInfluenceSearch] = useState<string>('');
+  const [isInfluenceLibraryCollapsed, setIsInfluenceLibraryCollapsed] = useState<boolean>(false);
   const [lastForgedStyle, setLastForgedStyle] = useState<{ name: string; desc: string } | null>(null);
   const [styleDropdownOpen, setStyleDropdownOpen] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
+  const mainScrollContainerRef = useRef<HTMLDivElement | null>(null);
   const [customModalName, setCustomModalName] = useState('');
   const [customModalDesc, setCustomModalDesc] = useState('');
   const [isAutoFilling, setIsAutoFilling] = useState(false);
@@ -1485,6 +1503,7 @@ export const App: React.FC = () => {
       setCurrentTime(0);
       setCurrentPlaybackIndex(0);
       setStoryboard(null);
+      setCollapsedGroups(new Set());
       setGeneratedScript('');
       setIsSlideshowMode(false);
       
@@ -1999,6 +2018,7 @@ export const App: React.FC = () => {
   
     setLoading(true);
     setStoryboard(null);
+    setCollapsedGroups(new Set());
     stopRef.current = false;
     setProgress('Initializing Director AI...');
   
@@ -2006,17 +2026,29 @@ export const App: React.FC = () => {
       const style = VISUAL_STYLES.find(s => s.id === selectedStyleId) || VISUAL_STYLES[0];
       const influenceList = getInfluenceDescriptions(selectedInfluences, customInfluences);
       const referenceContext = visualRefs.length > 0 ? `${visualRefs.map((r, i) => `CHARACTER ${i + 1}: "${r.name}" - Appearance: ${r.description}`).join('\n')}` : "";
-      const durationContext = audioDuration > 0 ? `Total Duration: ${Math.floor(audioDuration)}s.` : "";
+      const durationContext = audioDuration > 0
+        ? (() => {
+            const exactDur = Math.round(audioDuration);
+            const minScenes = Math.max(1, Math.ceil(exactDur / 10));
+            const maxScenes = Math.max(minScenes, Math.floor(exactDur / 5));
+            const targetScenes = Math.max(minScenes, Math.min(maxScenes, Math.round(exactDur / 7.5)));
+            return `Total Audio Duration: ${exactDur} seconds (${formatTime(exactDur)}). CRITICAL PACING REQUIREMENT: Every scene MUST be 5 to 10 seconds long, so you MUST output between ${minScenes} and ${maxScenes} scenes (target ~${targetScenes} scenes) spanning the ENTIRE song from 0:00 to ${formatTime(exactDur)}. Group contiguous scenes into logical song sections (Intro, Verse 1, Chorus 1, Verse 2, Bridge, Drop / Climax, Outro) without fragmenting single scenes.`;
+          })()
+        : `Pacing Guideline: Each scene should be 5 to 10 seconds long. Group contiguous scenes into logical song sections (Intro, Verse 1, Chorus 1, Verse 2, Bridge, Drop / Climax, Outro).`;
       const thresholdContext = `Scene Splitting Sensitivity (0-100, higher means more sensitive to rhythmic changes): ${sceneSplitThreshold}`;
   
       setProgress('Breaking down the script...');
-      const beatSheetPrompt = `Analyze these lyrics and narrative to create a simple beat sheet. Break it down into logical scenes.
+      const beatSheetOutputInstruction = provider === 'gemini'
+        ? `Output ONLY a valid JSON array of objects with keys: "lyric", "beat" (a one-sentence action), "duration" (number between 5 and 10), and "groupName". Ensure the JSON is clean and complete.`
+        : `Output ONLY a valid JSON object of the form {"scenes": [ ... ]} where each item in "scenes" has keys: "lyric", "beat" (a one-sentence action), "duration" (number between 5 and 10), and "groupName". Ensure the JSON is clean and complete.`;
+
+      const beatSheetPrompt = `Analyze these lyrics and narrative to create a complete, properly paced beat sheet covering the entire song.
 Lyrics:
 ${lyrics}
 Narrative: ${narrative}
 ${durationContext}
 ${thresholdContext}
-Output ONLY a valid JSON array of objects with keys: "lyric", "beat" (a one-sentence action), and optional "groupName". Ensure the JSON is clean and complete.`;
+${beatSheetOutputInstruction}`;
   
       let beatSheetJsonText = '';
       if (provider === 'gemini') {
@@ -2025,7 +2057,7 @@ Output ONLY a valid JSON array of objects with keys: "lyric", "beat" (a one-sent
           contents: beatSheetPrompt,
           config: {
             responseMimeType: 'application/json',
-            responseSchema: { type: Type.ARRAY, items: { type: Type.OBJECT, properties: { lyric: { type: Type.STRING }, beat: { type: Type.STRING }, groupName: { type: Type.STRING } }, required: ["lyric", "beat"] } }
+            responseSchema: { type: Type.ARRAY, items: { type: Type.OBJECT, properties: { lyric: { type: Type.STRING }, beat: { type: Type.STRING }, duration: { type: Type.NUMBER }, groupName: { type: Type.STRING } }, required: ["lyric", "beat"] } }
           }
         });
         updateUsage(beatSheetResult);
@@ -2035,10 +2067,25 @@ Output ONLY a valid JSON array of objects with keys: "lyric", "beat" (a one-sent
       }
   
       if (stopRef.current) return;
-      const beats: Beat[] = normalizeKeys(JSON.parse(cleanJSON(beatSheetJsonText)));
+      let beats: Beat[] = normalizeKeys(JSON.parse(cleanJSON(beatSheetJsonText)));
       
       if (!beats || beats.length === 0) {
           throw new Error("The AI failed to break down your script into scenes. Try simplifying your lyrics or narrative.");
+      }
+
+      // Guarantee full-song 5–10s pacing whenever an audio track is loaded
+      if (audioDuration > 0) {
+          beats = ensureTimedBeatsForDuration(beats, audioDuration, {
+            minSceneDuration: 5.0,
+            maxSceneDuration: 10.0,
+            targetSceneDuration: 7.5
+          });
+      } else {
+          beats = beats.map((b, idx) => ({
+            ...b,
+            duration: Math.max(5, Math.min(10, Number(b.duration) || 7)),
+            groupName: (b.groupName || '').trim() || `Section ${Math.floor(idx / 4) + 1}`
+          }));
       }
   
       let fullStoryboard: ScenePrompt[] = [];
@@ -2052,9 +2099,13 @@ Output ONLY a valid JSON array of objects with keys: "lyric", "beat" (a one-sent
         
         const batchIdx = Math.floor(i / BATCH_SIZE);
         const batch = beats.slice(i, i + BATCH_SIZE);
-        setProgress(`Detailing scenes ${i + 1}-${Math.min(i + BATCH_SIZE, beats.length)}...`);
+        setProgress(`Detailing scenes ${i + 1}-${Math.min(i + BATCH_SIZE, beats.length)} of ${beats.length}...`);
         setBatchGenState(prev => ({ ...prev, current: batchIdx + 1 }));
   
+        const batchOutputFormat = provider === 'gemini'
+          ? `OUTPUT: Return ONLY a valid JSON Array containing EXACTLY ${batch.length} scene objects (one per beat in order).\nKeys: "lyric", "description", "imagePrompt", "videoPrompts", "soraPrompt", "duration", "groupName".`
+          : `OUTPUT: Return ONLY a valid JSON object of the form {"scenes": [ ... ]} containing EXACTLY ${batch.length} scene objects (one per beat in order).\nEach scene object keys: "lyric", "description", "imagePrompt", "videoPrompts", "soraPrompt", "duration", "groupName".`;
+
         const batchPrompt = `Act as an expert film director and imaginative creative partner, not just a technical transcriber.
 
 **CREATIVE MANDATE:**
@@ -2071,7 +2122,7 @@ Narrative: "${narrative}"
 CASTING:
 ${referenceContext ? referenceContext : "No specific character references provided."}
 
-SCENE LENGTH CONSTRAINT: Each scene MUST be between 4 and 10 seconds.
+SCENE LENGTH CONSTRAINT: Each scene MUST be between 5 and 10 seconds. Keep each beat's provided duration and groupName intact.
 
 **PROMPT GENERATION RULES:**
 1.  **DESCRIPTION:** A concise, one-sentence summary of the visual beat.
@@ -2082,13 +2133,12 @@ SCENE LENGTH CONSTRAINT: Each scene MUST be between 4 and 10 seconds.
 3.  **VIDEO PROMPTS (MOTION):** Provide three distinct, highly creative cinematic interpretations for camera movement.
 4.  **SORA/VEO/KLING PROMPT (NARRATIVE):** Synthesize the best ideas into a single, rich, evocative paragraph for a high-fidelity video model. It is critical to include specific, subtle animation cues for all characters mentioned (e.g., 'a character subtly averts their gaze,' 'a character's shoulders slump in defeat,' 'a character gestures excitedly with their hands'). These details are essential for creating a lifelike and emotionally resonant scene.
 
-BEATS TO PROCESS:
+BEATS TO PROCESS (${batch.length} scenes — return all ${batch.length}):
 ${JSON.stringify(batch)}
 
-OUTPUT: Return ONLY a valid JSON Array of objects for THIS BATCH.
-Keys: "lyric", "description", "imagePrompt", "videoPrompts", "soraPrompt", "duration", "groupName".
+${batchOutputFormat}
 
-IMPORTANT: Respond with ONLY a valid, complete JSON array of scene objects. Do not include any other text, titles, or markdown formatting. The JSON must be perfect.`;
+IMPORTANT: Respond with ONLY valid, complete JSON. Do not include any other text, titles, or markdown formatting.`;
   
         let batchJsonText = '';
         try {
@@ -2115,12 +2165,37 @@ IMPORTANT: Respond with ONLY a valid, complete JSON array of scene objects. Do n
             }
 
             const batchData: any[] = normalizeKeys(JSON.parse(cleanedBatchJson));
-            const processedBatch = batchData.map(d => ({ 
-                ...d, 
-                id: generateUUID(),
-                transitionIn: 'none',
-                transitionOut: 'none'
-            }));
+            // Always iterate over `batch` 1-to-1 so NO beats are ever silently dropped
+            const processedBatch = batch.map((originalBeat, idx) => {
+                const detail = Array.isArray(batchData) ? batchData[idx] : null;
+                const textSnippet = originalBeat.lyric?.trim() || originalBeat.beat || 'Cinematic sequence';
+                const styleName = style?.name || 'Cinematic Film';
+                const fallbackImagePrompt = `${textSnippet}. Wide cinematic shot, 35mm lens, ${styleName} aesthetic, atmospheric lighting, shot on Kodak Vision3 500T.`;
+                const parsedDur = Number(detail?.duration);
+                const resolvedDuration = audioDuration > 0 && originalBeat.duration
+                  ? originalBeat.duration
+                  : (Number.isFinite(parsedDur) && parsedDur >= 5 && parsedDur <= 10 ? parsedDur : (originalBeat.duration || 7));
+                const resolvedVideoPrompts = (Array.isArray(detail?.videoPrompts) && detail.videoPrompts.length > 0)
+                  ? detail.videoPrompts
+                  : [
+                      `Subtle slow dolly push-in toward the subject, soft atmospheric glow: ${textSnippet}`,
+                      `Dynamic sweeping camera track capturing the motion with cinematic depth: ${textSnippet}`,
+                      `Stylistic slow-motion pan with dramatic lighting accents and shallow depth of field: ${textSnippet}`
+                    ];
+
+                return {
+                    id: generateUUID(),
+                    lyric: detail?.lyric || originalBeat.lyric || '',
+                    description: detail?.description || originalBeat.beat || textSnippet,
+                    imagePrompt: detail?.imagePrompt || fallbackImagePrompt,
+                    videoPrompts: resolvedVideoPrompts,
+                    soraPrompt: detail?.soraPrompt || `A cinematic video shot in ${styleName} aesthetic. ${textSnippet}. Smooth camera movement with rich atmospheric lighting and natural motion.`,
+                    duration: resolvedDuration,
+                    groupName: originalBeat.groupName || detail?.groupName || 'Sequence',
+                    transitionIn: 'none',
+                    transitionOut: 'none'
+                };
+            });
             fullStoryboard.push(...processedBatch);
             setStoryboard(recalcTimeline([...fullStoryboard]));
             setBatchGenState(prev => ({ ...prev, success: prev.success + 1 }));
@@ -2144,8 +2219,8 @@ IMPORTANT: Respond with ONLY a valid, complete JSON array of scene objects. Do n
                         `Stylistic slow-motion pan with dramatic lighting accents and shallow depth of field: ${textSnippet}`
                     ],
                     soraPrompt: `A cinematic video shot in ${styleName} aesthetic. ${textSnippet}. The camera moves smoothly through the scene capturing natural lifelike movements and authentic expressions with cinematic depth of field.`,
-                    duration: 4,
-                    groupName: b.groupName,
+                    duration: b.duration || 7,
+                    groupName: b.groupName || 'Sequence',
                     startTime: '00:00',
                     endTime: '00:00',
                     transitionIn: 'none',
@@ -2185,6 +2260,7 @@ IMPORTANT: Respond with ONLY a valid, complete JSON array of scene objects. Do n
 
     setLoading(true);
     setStoryboard(null);
+    setCollapsedGroups(new Set());
     stopRef.current = false;
     setProgress('Preparing audio track...');
     
@@ -2328,9 +2404,9 @@ OUTPUT: Return ONLY a valid JSON Array of objects with keys: "lyric" (string), "
             dropsToUse,
             lyrics,
             {
-              minSceneDuration: 4.0,
+              minSceneDuration: 5.0,
               maxSceneDuration: 10.0,
-              targetSceneDuration: 6.0,
+              targetSceneDuration: 7.0,
               sensitivity: snapSensitivity
             }
           );
@@ -2347,28 +2423,19 @@ OUTPUT: Return ONLY a valid JSON Array of objects with keys: "lyric" (string), "
           throw new Error("Could not extract scenes from this audio track. Try trimming or using a shorter MP3/WAV track, or paste lyrics manually.");
         }
         
-        // Normalize durations to match exactDuration
-        const currentTotal = beats.reduce((acc, b) => acc + (b.duration || 0), 0);
-        if (currentTotal > 0 && Math.abs(currentTotal - exactDuration) > 0.1) {
-            const factor = exactDuration / currentTotal;
-            beats.forEach(b => {
-                b.duration = Math.round((b.duration || 4) * factor * 10) / 10;
-            });
-            // Final adjustment for rounding errors
-            const newTotal = beats.reduce((acc, b) => acc + (b.duration || 0), 0);
-            const diff = exactDuration - newTotal;
-            const lastBeat = beats[beats.length - 1];
-            if (lastBeat) {
-                lastBeat.duration = Math.round(((lastBeat.duration || 0) + diff) * 10) / 10;
-            }
-        }
+        // Guarantee full-song 5–10s pacing spanning exactDuration (prevents 8-scene under-segmentation)
+        beats = ensureTimedBeatsForDuration(beats, exactDuration, {
+          minSceneDuration: 5.0,
+          maxSceneDuration: 10.0,
+          targetSceneDuration: 7.0
+        });
 
         const extractedLyrics = beats.map(s => `[${s.groupName || 'Scene'}] ${s.lyric}`).join('\n');
         setLyrics(extractedLyrics);
         
         // --- STEP 2: Creative Detailing in Batches ---
         let fullStoryboard: ScenePrompt[] = [];
-        const BATCH_SIZE = 5;
+        const BATCH_SIZE = 3;
         const totalBatches = Math.ceil(beats.length / BATCH_SIZE);
         setBatchGenState({ generating: true, current: 0, total: totalBatches, success: 0, failures: 0 });
 
@@ -2377,8 +2444,12 @@ OUTPUT: Return ONLY a valid JSON Array of objects with keys: "lyric" (string), "
             
             const batchIdx = Math.floor(i / BATCH_SIZE);
             const batch = beats.slice(i, i + BATCH_SIZE);
-            setProgress(`Detailing scenes ${i + 1}-${Math.min(i + BATCH_SIZE, beats.length)}...`);
+            setProgress(`Detailing scenes ${i + 1}-${Math.min(i + BATCH_SIZE, beats.length)} of ${beats.length}...`);
             setBatchGenState(prev => ({ ...prev, current: batchIdx + 1 }));
+
+            const detailingOutputFormat = provider === 'gemini'
+              ? `OUTPUT: Return ONLY a valid JSON Array containing EXACTLY ${batch.length} scene objects (one per beat in order).\nKeys: "lyric", "description", "imagePrompt", "videoPrompts", "soraPrompt", "groupName".`
+              : `OUTPUT: Return ONLY a valid JSON object of the form {"scenes": [ ... ]} containing EXACTLY ${batch.length} scene objects (one per beat in order).\nEach scene object keys: "lyric", "description", "imagePrompt", "videoPrompts", "soraPrompt", "groupName".`;
 
             const batchDetailingPrompt = `Act as an expert film director. Your task is to creatively flesh out a pre-timed beat sheet.
 
@@ -2398,11 +2469,10 @@ ${referenceContext || "No specific character references provided."}
 3.  **VIDEO PROMPTS:** Provide three distinct, highly creative cinematic interpretations for camera movement.
 4.  **SORA/VEO/KLING PROMPT:** Synthesize the best ideas into a single, rich, evocative paragraph for a high-fidelity video model.
 
-BEATS TO PROCESS (Use the provided lyrics and group names):
+BEATS TO PROCESS (${batch.length} scenes — return all ${batch.length}, preserving their order and groupName):
 ${JSON.stringify(batch)}
 
-OUTPUT: Return ONLY a valid JSON Array of objects for THIS BATCH.
-Keys: "lyric", "description", "imagePrompt", "videoPrompts", "soraPrompt", "groupName".`;
+${detailingOutputFormat}`;
             
             try {
                 let batchJsonText = '';
@@ -2437,12 +2507,29 @@ Keys: "lyric", "description", "imagePrompt", "videoPrompts", "soraPrompt", "grou
                 if (stopRef.current) return;
                 const batchData: any[] = normalizeKeys(JSON.parse(cleanJSON(batchJsonText || '[]')));
                 
-                const processedBatch = batchData.map((detail, index) => {
-                    const originalBeat = batch[index];
+                // Always map over `batch` 1-to-1 so NO beats are ever silently dropped
+                const processedBatch = batch.map((originalBeat, index) => {
+                    const detail = Array.isArray(batchData) ? batchData[index] : null;
+                    const textSnippet = originalBeat.lyric?.trim() || originalBeat.beat || 'Cinematic sequence';
+                    const styleName = style?.name || 'Cinematic Film';
+                    const fallbackImagePrompt = `${textSnippet}. Wide cinematic shot, 35mm lens, ${styleName} visual aesthetic, dramatic lighting, shot on Kodak Vision3 500T.`;
+                    const resolvedVideoPrompts = (Array.isArray(detail?.videoPrompts) && detail.videoPrompts.length > 0)
+                      ? detail.videoPrompts
+                      : [
+                          `Subtle slow dolly push-in toward the subject, soft atmospheric glow: ${textSnippet}`,
+                          `Dynamic sweeping camera track capturing the motion with cinematic depth: ${textSnippet}`,
+                          `Stylistic slow-motion pan with dramatic lighting accents and shallow depth of field: ${textSnippet}`
+                        ];
+
                     return {
-                        ...detail,
                         id: generateUUID(),
-                        duration: originalBeat.duration || 4,
+                        lyric: detail?.lyric || originalBeat.lyric || '',
+                        description: detail?.description || originalBeat.beat || textSnippet,
+                        imagePrompt: detail?.imagePrompt || fallbackImagePrompt,
+                        videoPrompts: resolvedVideoPrompts,
+                        soraPrompt: detail?.soraPrompt || `A cinematic video shot in ${styleName} aesthetic. ${textSnippet}. Smooth camera movement capturing lifelike motion and atmospheric lighting.`,
+                        duration: originalBeat.duration || 7,
+                        groupName: originalBeat.groupName || detail?.groupName || 'Sequence',
                         transitionIn: 'none',
                         transitionOut: 'none'
                     };
@@ -2463,7 +2550,7 @@ Keys: "lyric", "description", "imagePrompt", "videoPrompts", "soraPrompt", "grou
                     return {
                         id: generateUUID(),
                         lyric: b.lyric || '',
-                        description: textSnippet,
+                        description: b.beat || textSnippet,
                         imagePrompt: baseVisual,
                         videoPrompts: [
                             `Subtle slow dolly push-in toward the subject, soft atmospheric glow: ${textSnippet}`,
@@ -2471,8 +2558,8 @@ Keys: "lyric", "description", "imagePrompt", "videoPrompts", "soraPrompt", "grou
                             `Stylistic slow-motion pan with dramatic lighting accents and shallow depth of field: ${textSnippet}`
                         ],
                         soraPrompt: `A cinematic video shot in ${styleName} aesthetic. ${textSnippet}. The camera moves smoothly through the scene capturing natural lifelike movements and authentic expressions with cinematic depth of field.`,
-                        duration: b.duration || 4,
-                        groupName: b.groupName,
+                        duration: b.duration || 7,
+                        groupName: b.groupName || 'Sequence',
                         startTime: '00:00',
                         endTime: '00:00',
                         transitionIn: 'none',
@@ -2969,6 +3056,105 @@ Keys: "lyric", "description", "imagePrompt", "videoPrompts", "soraPrompt", "grou
     setVisualRefs(prev => prev.filter(r => r.id !== id));
   };
 
+  const { storyboardGroupRuns, sceneIndexToRunMap } = useMemo(() => {
+    const runs: Array<{
+      runKey: string;
+      groupName: string;
+      startIdx: number;
+      endIdx: number;
+      count: number;
+      startTime: string;
+      endTime: string;
+    }> = [];
+    const indexMap = new Map<number, (typeof runs)[number]>();
+    if (!storyboard || storyboard.length === 0) {
+      return { storyboardGroupRuns: runs, sceneIndexToRunMap: indexMap };
+    }
+    for (let i = 0; i < storyboard.length; i++) {
+      const name = (storyboard[i].groupName || '').trim() || 'Storyboard';
+      const prev = runs[runs.length - 1];
+      if (prev && prev.groupName === name) {
+        prev.endIdx = i;
+        prev.count++;
+        prev.endTime = storyboard[i].endTime || prev.endTime;
+        indexMap.set(i, prev);
+      } else {
+        const run = {
+          runKey: `run-${i}`,
+          groupName: name,
+          startIdx: i,
+          endIdx: i,
+          count: 1,
+          startTime: storyboard[i].startTime || '0:00',
+          endTime: storyboard[i].endTime || '0:00',
+        };
+        runs.push(run);
+        indexMap.set(i, run);
+      }
+    }
+    return { storyboardGroupRuns: runs, sceneIndexToRunMap: indexMap };
+  }, [storyboard]);
+
+  const scrollToSceneCard = (index: number, highlight = true) => {
+    if (!storyboard || index < 0 || index >= storyboard.length) return;
+    const run = sceneIndexToRunMap.get(index);
+    const wasCollapsed = Boolean(run && collapsedGroups.has(run.runKey));
+    if (run && wasCollapsed) {
+      setCollapsedGroups(prev => {
+        const next = new Set(prev);
+        next.delete(run.runKey);
+        return next;
+      });
+    }
+    const doScroll = () => {
+      const sceneCard = document.getElementById(`scene-card-${index}`);
+      if (sceneCard) {
+        sceneCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        if (highlight) {
+          sceneCard.classList.add('ring-2', 'ring-blue-400');
+          setTimeout(() => sceneCard.classList.remove('ring-2', 'ring-blue-400'), 1800);
+        }
+      }
+    };
+    if (wasCollapsed) {
+      setTimeout(doScroll, 60);
+    } else {
+      doScroll();
+    }
+  };
+
+  const scrollToGroupRun = (runKey: string) => {
+    const wasCollapsed = collapsedGroups.has(runKey);
+    if (wasCollapsed) {
+      setCollapsedGroups(prev => {
+        const next = new Set(prev);
+        next.delete(runKey);
+        return next;
+      });
+    }
+    const doScroll = () => {
+      const el = document.getElementById(`section-header-${runKey}`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    };
+    if (wasCollapsed) {
+      setTimeout(doScroll, 60);
+    } else {
+      doScroll();
+    }
+  };
+
+  const toggleAllGroupsCollapse = () => {
+    if (storyboardGroupRuns.length === 0) return;
+    const allCollapsed = storyboardGroupRuns.every(r => collapsedGroups.has(r.runKey));
+    if (allCollapsed) {
+      setCollapsedGroups(new Set());
+    } else {
+      setCollapsedGroups(new Set(storyboardGroupRuns.map(r => r.runKey)));
+    }
+  };
+
   const jumpToScene = (index: number) => {
       if (!storyboard || index < 0 || index >= storyboard.length) return;
       let startTime = 0;
@@ -2986,10 +3172,7 @@ Keys: "lyric", "description", "imagePrompt", "videoPrompts", "soraPrompt", "grou
           setCurrentPlaybackIndex(index);
       }
 
-      const sceneCard = document.getElementById(`scene-card-${index}`);
-      if (sceneCard) {
-          sceneCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      }
+      scrollToSceneCard(index, false);
   };
 
   const handleTimelineSeek = (timeInSeconds: number) => {
@@ -3604,9 +3787,9 @@ Keys: "lyric", "description", "imagePrompt", "videoPrompts", "soraPrompt", "grou
     return `${parts.join('_')}.${cleanExt}`;
   };
 
-  const startRenameGroup = (groupName: string) => {
-    setEditingGroupName(groupName);
-    setRenameGroupInput(groupName);
+  const startRenameGroup = (editKey: string, currentLabel?: string) => {
+    setEditingGroupName(editKey);
+    setRenameGroupInput(currentLabel ?? editKey);
   };
 
   const cancelRenameGroup = () => {
@@ -3614,7 +3797,7 @@ Keys: "lyric", "description", "imagePrompt", "videoPrompts", "soraPrompt", "grou
     setRenameGroupInput('');
   };
 
-  const confirmRenameGroup = (oldName: string, newNameRaw: string) => {
+  const confirmRenameGroup = (oldName: string, newNameRaw: string, rangeStart?: number, rangeEnd?: number) => {
     const newName = newNameRaw.trim();
     if (!newName || newName === oldName) {
       cancelRenameGroup();
@@ -3627,8 +3810,12 @@ Keys: "lyric", "description", "imagePrompt", "videoPrompts", "soraPrompt", "grou
 
     pushToHistory();
     let updatedCount = 0;
-    const updated = storyboard.map(scene => {
-      if ((scene.groupName || 'Default') === oldName) {
+    const hasScopedRange = typeof rangeStart === 'number' && typeof rangeEnd === 'number';
+    const updated = storyboard.map((scene, idx) => {
+      const inTarget = hasScopedRange
+        ? idx >= rangeStart! && idx <= rangeEnd!
+        : (scene.groupName || 'Default') === oldName;
+      if (inTarget) {
         updatedCount++;
         return { ...scene, groupName: newName };
       }
@@ -3636,14 +3823,8 @@ Keys: "lyric", "description", "imagePrompt", "videoPrompts", "soraPrompt", "grou
     });
 
     setStoryboard(updated);
-    if (collapsedGroups.has(oldName)) {
-      const nextCollapsed = new Set(collapsedGroups);
-      nextCollapsed.delete(oldName);
-      nextCollapsed.add(newName);
-      setCollapsedGroups(nextCollapsed);
-    }
     cancelRenameGroup();
-    setNotification(`Renamed group "${oldName}" to "${newName}" (${updatedCount} scene${updatedCount === 1 ? '' : 's'})`);
+    setNotification(`Renamed section "${oldName}" to "${newName}" (${updatedCount} scene${updatedCount === 1 ? '' : 's'})`);
     setTimeout(() => setNotification(null), 3500);
   };
 
@@ -5242,7 +5423,8 @@ Return ONLY a JSON object with keys:
             }
 
             try {
-              const parsed = JSON.parse(cleanJSON(rawJson));
+              const parsedRaw = JSON.parse(cleanJSON(rawJson));
+              const parsed = Array.isArray(parsedRaw) ? (parsedRaw[0] || {}) : parsedRaw;
               if (parsed.imagePrompt) newStoryboard[sceneIdx].imagePrompt = parsed.imagePrompt;
               if (Array.isArray(parsed.videoPrompts) && parsed.videoPrompts.length === 3) {
                 newStoryboard[sceneIdx].videoPrompts = parsed.videoPrompts;
@@ -5412,7 +5594,8 @@ Output ONLY valid JSON with keys:
           rawJson = await performProviderRequest(adaptPrompt, true);
         }
 
-        const parsed = JSON.parse(cleanJSON(rawJson));
+        const parsedRaw = JSON.parse(cleanJSON(rawJson));
+        const parsed = Array.isArray(parsedRaw) ? (parsedRaw[0] || {}) : parsedRaw;
         const updatedScene = { ...newStoryboard[sceneIdx] };
 
         if (config.adaptImagePrompts && parsed.imagePrompt) {
@@ -6977,7 +7160,13 @@ ${JSON.stringify(simplifiedBatch, null, 2)}
   const errorTitle = isErrorObject ? errorMessage.title : "An Error Occurred";
   const errorBody = isErrorObject ? errorMessage.body : (typeof errorMessage === 'string' ? errorMessage : '');
 
-  const activeProviderName = provider === 'gemini' ? `Gemini (${geminiMainModel})` : provider === 'ollama' ? `Ollama (${ollamaModel})` : `OpenRouter (${openRouterModel})`;
+  const activeProviderName =
+    provider === 'pollinations' ? `Pollinations (${pollinationsModel || 'openai'})` :
+    provider === 'gemini' ? `Gemini (${geminiMainModel})` :
+    provider === 'openai' ? `OpenAI (${openAIModel})` :
+    provider === 'ollama' ? `Ollama (${ollamaModel})` :
+    provider === 'lmstudio' ? `LM Studio (${lmStudioModel || 'local'})` :
+    `OpenRouter (${openRouterModel})`;
 
   return (
     <div className={`h-screen w-full flex flex-col bg-black text-gray-100 font-sans transition-colors duration-1000 overflow-hidden selection:bg-red-900 selection:text-white`}>
@@ -7321,7 +7510,7 @@ ${JSON.stringify(simplifiedBatch, null, 2)}
         </div>
       )}
 
-      <div className="flex-1 overflow-y-auto relative z-10 custom-scrollbar">
+      <div ref={mainScrollContainerRef} className="flex-1 overflow-y-auto relative z-10 custom-scrollbar">
         <main className="grid grid-cols-1 md:grid-cols-12 gap-6 px-4 sm:px-6 pt-4 sm:pt-6 pb-6 max-w-[1920px] mx-auto w-full min-h-full">
             
             {/* Mobile Tab Switcher */}
@@ -7840,17 +8029,44 @@ Example:
                     </div>
                 </div>
 
-                <div id="influence-library-section" className="bg-[#121212] rounded-xl border border-white/10 shadow-xl overflow-hidden flex flex-col shrink-0 h-[680px]">
-                    <div className="bg-white/5 px-4 py-3 border-b border-white/5 flex flex-col gap-3 shrink-0">                        <div className="flex justify-between items-center"> 
+                <div id="influence-library-section" className={`bg-[#121212] rounded-xl border border-white/10 shadow-xl overflow-hidden flex flex-col shrink-0 transition-all ${isInfluenceLibraryCollapsed ? 'h-auto' : 'h-[680px]'}`}>
+                    <div className="bg-white/5 px-4 py-3 border-b border-white/5 flex flex-col gap-3 shrink-0">                        <div className="flex justify-between items-center gap-2 flex-wrap"> 
   <div className="flex items-center gap-2 overflow-hidden"> 
-    <label className="text-xs font-bold text-gray-300 uppercase tracking-wider truncate">Influence Library</label> 
+    <button
+      type="button"
+      onClick={() => setIsInfluenceLibraryCollapsed(prev => !prev)}
+      className="flex items-center gap-1.5 text-xs font-bold text-gray-300 hover:text-white uppercase tracking-wider truncate"
+      title={isInfluenceLibraryCollapsed ? 'Expand Influence Library' : 'Collapse Influence Library to give Storyboard more vertical space'}
+    >
+      <ChevronRight size={14} className={`text-blue-400 transition-transform duration-200 shrink-0 ${!isInfluenceLibraryCollapsed ? 'rotate-90' : ''}`} />
+      <span>Influence Library</span>
+    </button>
     <span className={`text-[10px] px-2 py-0.5 rounded-full border shrink-0 font-bold ${selectedInfluences.length > 0 ? 'bg-blue-600/30 text-blue-200 border-blue-400/50' : 'bg-white/5 text-gray-500 border-white/10'}`}>
       {selectedInfluences.length} Selected
     </span>
   </div> 
-  <div className="flex items-center gap-3">
+  <div className="flex items-center gap-2.5">
+    {storyboard && storyboard.length > 0 && (
+      <button
+        type="button"
+        onClick={() => document.getElementById('storyboard-container')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+        className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/15 hover:bg-cyan-500/30 text-cyan-300 border border-cyan-500/30 font-bold flex items-center gap-1 transition-colors shrink-0"
+        title="Scroll straight down to Storyboard"
+      >
+        <ArrowDown size={10} />
+        <span>Storyboard ({storyboard.length})</span>
+      </button>
+    )}
     <button onClick={()=>selectAllInfluences(customInfluences, setSelectedInfluences)} className="text-[10px] text-blue-400 hover:text-white flex items-center gap-0.5 transition-colors shrink-0">Select All</button>
     <button onClick={()=>setSelectedInfluences([])} disabled={selectedInfluences.length===0} className="text-[10px] text-gray-500 hover:text-white flex items-center gap-0.5 transition-colors shrink-0 disabled:opacity-30"><X size={10}/> Clear</button> 
+    <button
+      type="button"
+      onClick={() => setIsInfluenceLibraryCollapsed(prev => !prev)}
+      className="text-[10px] px-2 py-0.5 rounded bg-white/5 hover:bg-white/15 text-gray-300 hover:text-white border border-white/10 font-semibold transition-colors shrink-0"
+      title={isInfluenceLibraryCollapsed ? 'Expand Influence Library' : 'Minimize Influence Library'}
+    >
+      {isInfluenceLibraryCollapsed ? 'Expand' : 'Hide'}
+    </button>
   </div>
 </div>
                         {selectedInfluences.length > 0 && (
@@ -7869,6 +8085,7 @@ Example:
                             ))}
                           </div>
                         )}
+                        {!isInfluenceLibraryCollapsed && (
                         <div className="flex flex-col gap-2.5">
                             {/* STYLE FORGE — Featured AI Master Cinematographer Panel */}
                             <div className="rounded-xl bg-gradient-to-br from-purple-950/65 via-[#181226] to-amber-950/35 border border-purple-400/45 p-3 shadow-lg shadow-purple-950/30">
@@ -7974,9 +8191,11 @@ Example:
                                 )}
                             </div>
                         </div>
+                        )}
 
                     </div>
                     
+                    {!isInfluenceLibraryCollapsed && (
                     <div className="flex-1 overflow-y-auto p-4 custom-scrollbar bg-[#0e0e0e]">
                         <div className="space-y-8">
                             {Object.entries(getFilteredCategories()).map(([cat, items]) => (
@@ -8015,6 +8234,7 @@ Example:
                             )}
                         </div>
                     </div>
+                    )}
                 </div>
 
                 {isGeneratingAnimatic && (
@@ -8028,9 +8248,9 @@ Example:
                 )}
 
                 {storyboard && (
-                    <div id="storyboard-container" className="w-full max-w-full min-w-0 overflow-hidden space-y-6 animate-in fade-in slide-in-from-bottom-4 duration-500 pb-20 box-border">
-                        {/* Sticky Storyboard Header & Clean Wrapped Toolbar */}
-                        <div className="w-full max-w-full border-b-2 border-white/20 pb-3 mb-4 sticky top-0 bg-black/95 backdrop-blur-md z-20 pt-3 rounded-t-xl px-4 flex flex-col gap-2.5 shadow-xl box-border">
+                    <div id="storyboard-container" className="w-full max-w-full min-w-0 overflow-x-clip space-y-4 animate-in fade-in slide-in-from-bottom-4 duration-500 pb-20 box-border">
+                        {/* Storyboard Header & Action Toolbar (non-sticky so it doesn't eat viewport height while scrolling) */}
+                        <div className="w-full max-w-full border border-white/15 pb-3 bg-[#0d0d10]/95 backdrop-blur-md pt-3 rounded-xl px-4 flex flex-col gap-2.5 shadow-xl box-border">
                             {/* Top Tier: Title, View Switchers & Playback Status */}
                             <div className="flex items-center justify-between flex-wrap gap-3 w-full"> 
                                 <div className="flex items-center gap-3 flex-wrap">
@@ -8317,11 +8537,122 @@ Example:
                             </div>
                         )}
 
+                        {/* Sticky Compact Scroll Menu & Scene Jump Strip */}
+                        <div className="sticky top-0 z-30 -mx-1 px-3 py-2 bg-[#0a0c12]/95 backdrop-blur-xl border border-white/15 rounded-xl shadow-[0_8px_28px_rgba(0,0,0,0.75)] flex flex-col gap-2">
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                                {/* Quick Scene Jump Dropdown */}
+                                <div className="flex items-center gap-2 min-w-0 flex-1">
+                                    <span className="text-[10px] font-bold uppercase tracking-wider text-cyan-400 shrink-0 hidden sm:inline">Scroll Menu:</span>
+                                    <select
+                                        aria-label="Jump to Scene"
+                                        value={currentPlaybackIndex}
+                                        onChange={(e) => {
+                                            const targetIdx = Number(e.target.value);
+                                            if (Number.isFinite(targetIdx)) {
+                                                setCurrentPlaybackIndex(targetIdx);
+                                                scrollToSceneCard(targetIdx, true);
+                                            }
+                                        }}
+                                        className="bg-black/80 hover:bg-black border border-white/20 focus:border-cyan-400 rounded-lg px-2.5 py-1 text-xs text-gray-100 outline-none max-w-[260px] sm:max-w-[340px] truncate cursor-pointer"
+                                    >
+                                        {storyboard.map((s, idx) => {
+                                            const snippet = (s.lyric || s.description || '').replace(/\s+/g, ' ').slice(0, 38);
+                                            return (
+                                                <option key={s.id || idx} value={idx} className="bg-[#111] text-white">
+                                                    #{idx + 1} ({s.startTime || '0:00'} · {s.duration || 7}s) {s.groupName ? `[${s.groupName}] ` : ''}{snippet}
+                                                </option>
+                                            );
+                                        })}
+                                    </select>
+                                    <span className="text-[10px] font-mono text-gray-400 whitespace-nowrap hidden md:inline">
+                                        {storyboard.length} scenes · {totalDurationFormatted}
+                                    </span>
+                                </div>
+
+                                {/* Compact Stepper, Expand/Collapse All, Navigator & Back to Top */}
+                                <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                                    {storyboardGroupRuns.length > 0 && (
+                                        <button
+                                            type="button"
+                                            onClick={toggleAllGroupsCollapse}
+                                            className="px-2 py-1 rounded-md bg-white/5 hover:bg-white/15 border border-white/10 text-[10px] font-bold text-gray-200 hover:text-white transition-colors uppercase whitespace-nowrap"
+                                            title="Expand or collapse all song sections"
+                                        >
+                                            {storyboardGroupRuns.every(r => collapsedGroups.has(r.runKey)) ? 'Expand All' : 'Collapse All'}
+                                        </button>
+                                    )}
+                                    <div className="flex items-center bg-black/70 border border-white/15 rounded-md p-0.5">
+                                        <button onClick={handlePrevScene} disabled={currentPlaybackIndex === 0} className="p-1 hover:bg-white/10 text-gray-300 hover:text-white rounded disabled:opacity-25" title="Previous Scene">
+                                            <ChevronLeft size={13}/>
+                                        </button>
+                                        <span className="text-[10px] font-mono px-1.5 text-gray-200 font-bold whitespace-nowrap">
+                                            {currentPlaybackIndex + 1}/{storyboard.length}
+                                        </span>
+                                        <button onClick={handleNextScene} disabled={currentPlaybackIndex >= storyboard.length - 1} className="p-1 hover:bg-white/10 text-gray-300 hover:text-white rounded disabled:opacity-25" title="Next Scene">
+                                            <ChevronRight size={13}/>
+                                        </button>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        onClick={() => setShowSceneNavigator(true)}
+                                        className="px-2 py-1 rounded-md bg-blue-900/30 hover:bg-blue-800/50 border border-blue-500/40 text-blue-300 text-[10px] font-bold flex items-center gap-1 uppercase whitespace-nowrap"
+                                        title="Open full searchable Scene Quick Navigator"
+                                    >
+                                        <Compass size={11} />
+                                        <span className="hidden sm:inline">All</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            if (mainScrollContainerRef.current) {
+                                                mainScrollContainerRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+                                            } else {
+                                                window.scrollTo({ top: 0, behavior: 'smooth' });
+                                            }
+                                        }}
+                                        className="px-2 py-1 rounded-md bg-white/5 hover:bg-white/15 border border-white/10 text-gray-300 hover:text-white text-[10px] font-bold flex items-center gap-0.5 uppercase whitespace-nowrap"
+                                        title="Scroll back to top"
+                                    >
+                                        <ArrowUp size={11} />
+                                        <span className="hidden sm:inline">Top</span>
+                                    </button>
+                                </div>
+                            </div>
+
+                            {/* Horizontal Section Pills (1-click jump to any contiguous musical section) */}
+                            {storyboardGroupRuns.length > 1 && (
+                                <div className="flex items-center gap-1.5 overflow-x-auto thin-scrollbar pb-0.5">
+                                    {storyboardGroupRuns.map((run) => {
+                                        const isRunActive = currentPlaybackIndex >= run.startIdx && currentPlaybackIndex <= run.endIdx;
+                                        const isRunCollapsed = collapsedGroups.has(run.runKey);
+                                        return (
+                                            <button
+                                                key={run.runKey}
+                                                type="button"
+                                                onClick={() => scrollToGroupRun(run.runKey)}
+                                                className={`shrink-0 px-2.5 py-1 rounded-full text-[10px] font-bold border transition-all flex items-center gap-1.5 whitespace-nowrap ${
+                                                    isRunActive
+                                                        ? 'bg-cyan-600/30 text-cyan-200 border-cyan-400/60 shadow-sm'
+                                                        : isRunCollapsed
+                                                            ? 'bg-white/[0.03] text-gray-400 border-white/10 hover:text-white hover:border-white/25'
+                                                            : 'bg-white/5 text-gray-300 border-white/10 hover:bg-blue-600/20 hover:text-blue-200 hover:border-blue-400/40'
+                                                }`}
+                                                title={`Jump to ${run.groupName} (Scenes ${run.startIdx + 1}–${run.endIdx + 1} · ${run.startTime}–${run.endTime})`}
+                                            >
+                                                <span>{run.groupName}</span>
+                                                <span className="text-[9px] font-mono opacity-75">({run.count})</span>
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+                            )}
+                        </div>
+
                         {storyboard.some(s => s.isSelected) && (() => {
                             const selectedIndices = storyboard.map((s, i) => s.isSelected ? i : -1).filter(i => i !== -1);
                             const isTwoAdjacent = selectedIndices.length === 2 && selectedIndices[1] === selectedIndices[0] + 1;
                             return (
-                            <div className="w-full max-w-full flex gap-1.5 items-center bg-blue-950/80 p-2 rounded-xl border border-blue-500/40 mb-4 shadow-xl animate-in slide-in-from-top-2 sticky top-[100px] z-30 backdrop-blur-md flex-wrap box-border">
+                            <div className="w-full max-w-full flex gap-1.5 items-center bg-blue-950/90 p-2 rounded-xl border border-blue-500/40 mb-4 shadow-xl animate-in slide-in-from-top-2 sticky top-[88px] z-20 backdrop-blur-md flex-wrap box-border">
                                 <span className="text-[10px] font-bold text-blue-300 uppercase px-2 whitespace-nowrap">{selectedIndices.length} Selected</span>
                                 {isTwoAdjacent && (
                                     <button 
@@ -8451,39 +8782,44 @@ Example:
                         })()}
 
                         {storyboard.map((scene, idx) => {
-                            const isNewGroup = scene.groupName && (idx === 0 || scene.groupName !== storyboard[idx - 1]?.groupName);
-                            const isCollapsed = scene.groupName ? collapsedGroups.has(scene.groupName) : false;
+                            const run = sceneIndexToRunMap.get(idx);
+                            const isNewGroup = Boolean(run && run.startIdx === idx);
+                            const isCollapsed = run ? collapsedGroups.has(run.runKey) : false;
                             const isPlayingActive = idx === currentPlaybackIndex && isPlaying;
                             const linkedRefs = visualRefs.filter(ref => scene.linkedRefIds?.includes(ref.id));
                             const isBookmarked = savedScenes.some(s => s.id === scene.id);
                             const videoState = videoGenerationState[scene.id];
-                            const groupSceneCount = scene.groupName ? storyboard.filter(s => (s.groupName || 'Default') === scene.groupName).length : 0;
+                            const groupSceneCount = run ? run.count : 1;
+                            const sectionLabel = run ? run.groupName : (scene.groupName || 'Storyboard');
 
                             return (
                             <React.Fragment key={scene.id || `fallback-${idx}`}>
-                            {isNewGroup && (
-                              <div className="mt-8 mb-4 flex items-center justify-between bg-white/5 hover:bg-white/[0.07] p-3 rounded-xl border border-white/10 transition-colors group/groupheader">
-                                <div className="flex items-center gap-3 cursor-pointer select-none flex-1" onClick={() => toggleGroupCollapse(scene.groupName!)}>
-                                  <ChevronRight size={16} className={`text-gray-400 transition-transform duration-200 ${!isCollapsed ? 'rotate-90 text-blue-400' : ''}`} />
+                            {isNewGroup && run && (
+                              <div
+                                id={`section-header-${run.runKey}`}
+                                className="scroll-mt-28 mt-6 mb-3 flex items-center justify-between gap-2 flex-wrap bg-white/[0.06] hover:bg-white/[0.09] px-3.5 py-2.5 rounded-xl border border-white/15 transition-colors group/groupheader"
+                              >
+                                <div className="flex items-center gap-2.5 cursor-pointer select-none flex-1 min-w-0" onClick={() => toggleGroupCollapse(run.runKey)}>
+                                  <ChevronRight size={16} className={`text-gray-400 transition-transform duration-200 shrink-0 ${!isCollapsed ? 'rotate-90 text-cyan-400' : ''}`} />
                                   
-                                  {editingGroupName === scene.groupName ? (
+                                  {editingGroupName === run.runKey ? (
                                     <div className="flex items-center gap-2" onClick={e => e.stopPropagation()}>
                                       <input
                                         type="text"
                                         value={renameGroupInput}
                                         onChange={e => setRenameGroupInput(e.target.value)}
                                         onKeyDown={e => {
-                                          if (e.key === 'Enter') confirmRenameGroup(scene.groupName!, renameGroupInput);
+                                          if (e.key === 'Enter') confirmRenameGroup(sectionLabel, renameGroupInput, run.startIdx, run.endIdx);
                                           if (e.key === 'Escape') cancelRenameGroup();
                                         }}
                                         autoFocus
                                         className="bg-black border border-blue-500 text-sm font-bold text-white px-2.5 py-1 rounded-md outline-none w-56 focus:ring-1 focus:ring-blue-400 shadow-inner"
-                                        placeholder="Group Name..."
+                                        placeholder="Section Name..."
                                       />
                                       <button 
-                                        onClick={() => confirmRenameGroup(scene.groupName!, renameGroupInput)}
+                                        onClick={() => confirmRenameGroup(sectionLabel, renameGroupInput, run.startIdx, run.endIdx)}
                                         className="p-1.5 bg-green-900/40 hover:bg-green-800/60 text-green-300 border border-green-500/40 rounded-md transition-colors"
-                                        title="Save Group Name"
+                                        title="Save Section Name"
                                       >
                                         <Check size={14} />
                                       </button>
@@ -8496,40 +8832,52 @@ Example:
                                       </button>
                                     </div>
                                   ) : (
-                                    <div className="flex items-center gap-2.5">
-                                      <span className="text-sm font-bold text-blue-200 uppercase tracking-wider">{scene.groupName}</span>
-                                      <span className="text-[10px] text-gray-400 font-mono px-2 py-0.5 bg-white/5 rounded-full border border-white/5">
+                                    <div className="flex items-center gap-2 flex-wrap min-w-0">
+                                      <span className="text-sm font-bold text-blue-200 uppercase tracking-wider truncate">{sectionLabel}</span>
+                                      <span className="text-[10px] text-cyan-200 font-mono px-2 py-0.5 bg-cyan-500/15 rounded-full border border-cyan-400/30 whitespace-nowrap">
                                         {groupSceneCount} scene{groupSceneCount === 1 ? '' : 's'}
+                                      </span>
+                                      <span className="text-[10px] text-gray-400 font-mono whitespace-nowrap">
+                                        {run.startIdx === run.endIdx ? `Scene ${run.startIdx + 1}` : `Scenes ${run.startIdx + 1}–${run.endIdx + 1}`} · {run.startTime}–{run.endTime}
                                       </span>
                                       <button
                                         onClick={(e) => {
                                           e.stopPropagation();
-                                          startRenameGroup(scene.groupName!);
+                                          startRenameGroup(run.runKey, sectionLabel);
                                         }}
-                                        className="opacity-0 group-hover/groupheader:opacity-100 hover:opacity-100 p-1 text-gray-400 hover:text-white rounded hover:bg-white/10 transition-all ml-1"
-                                        title="Rename Sequence Group"
+                                        className="opacity-0 group-hover/groupheader:opacity-100 hover:opacity-100 p-1 text-gray-400 hover:text-white rounded hover:bg-white/10 transition-all"
+                                        title="Rename This Section"
                                       >
                                         <Edit3 size={13} />
                                       </button>
                                     </div>
                                   )}
                                 </div>
-                                <div className="flex items-center gap-2">
+                                <div className="flex items-center gap-2 shrink-0">
                                   <button
+                                    type="button"
+                                    onClick={() => toggleGroupCollapse(run.runKey)}
+                                    className="text-[10px] font-bold px-2.5 py-1 rounded-md bg-white/5 hover:bg-white/15 text-gray-300 hover:text-white border border-white/10 transition-colors uppercase whitespace-nowrap"
+                                    title={isCollapsed ? `Expand ${groupSceneCount} scene(s) in ${sectionLabel}` : `Collapse ${sectionLabel}`}
+                                  >
+                                    {isCollapsed ? `Show ${groupSceneCount}` : 'Hide'}
+                                  </button>
+                                  <button
+                                    type="button"
                                     onClick={() => {
-                                      const groupScenes = storyboard.filter(s => (s.groupName || 'Default') === scene.groupName);
-                                      const allSelected = groupScenes.every(s => s.isSelected);
-                                      setStoryboard(storyboard.map(s => {
-                                        if ((s.groupName || 'Default') === scene.groupName) {
+                                      const runScenes = storyboard.slice(run.startIdx, run.endIdx + 1);
+                                      const allSelected = runScenes.every(s => s.isSelected);
+                                      setStoryboard(storyboard.map((s, sIdx) => {
+                                        if (sIdx >= run.startIdx && sIdx <= run.endIdx) {
                                           return { ...s, isSelected: !allSelected };
                                         }
                                         return s;
                                       }));
                                     }}
-                                    className="text-[10px] text-gray-400 hover:text-white px-2 py-1 rounded hover:bg-white/10 transition-colors uppercase font-bold"
-                                    title="Toggle selection for all scenes in this group"
+                                    className="text-[10px] text-gray-400 hover:text-white px-2 py-1 rounded hover:bg-white/10 transition-colors uppercase font-bold whitespace-nowrap"
+                                    title={`Toggle selection for Scenes ${run.startIdx + 1}–${run.endIdx + 1}`}
                                   >
-                                    Select Group
+                                    Select Section
                                   </button>
                                 </div>
                               </div>
@@ -8537,7 +8885,7 @@ Example:
                             {!isCollapsed && (
                                 <div 
                                     id={`scene-card-${idx}`}
-                                    className={`p-4 rounded-xl border bg-[#121212] mb-4 relative group transition-all duration-300 ease-out hover:scale-[1.008] hover:-translate-y-0.5 hover:shadow-[0_10px_30px_rgba(0,0,0,0.5),0_0_20px_rgba(59,130,246,0.15)] min-w-0 max-w-full overflow-hidden ${
+                                    className={`scroll-mt-28 p-4 rounded-xl border bg-[#121212] mb-4 relative group transition-all duration-300 ease-out hover:scale-[1.008] hover:-translate-y-0.5 hover:shadow-[0_10px_30px_rgba(0,0,0,0.5),0_0_20px_rgba(59,130,246,0.15)] min-w-0 max-w-full overflow-hidden ${
                                         scene.isSelected 
                                             ? 'border-blue-500/60 bg-blue-950/20 shadow-[0_0_25px_rgba(59,130,246,0.25)] ring-1 ring-blue-500/40' 
                                             : 'border-white/10 hover:border-white/25'
@@ -8553,7 +8901,8 @@ Example:
                                             </div>
                                             <div className="flex-1 min-w-0">
                                                  <div className="flex items-center gap-3 mb-2 flex-wrap">
-                                                    <div className="text-[10px] font-mono text-gray-500 bg-white/5 px-2 py-1 rounded border border-white/5 whitespace-nowrap"> {scene.startTime} - {scene.endTime} </div>
+                                                    <span className="text-[10px] font-mono font-bold text-cyan-300 bg-cyan-950/60 px-2 py-1 rounded border border-cyan-500/30 whitespace-nowrap">Scene #{idx + 1}</span>
+                                                    <div className="text-[10px] font-mono text-gray-400 bg-white/5 px-2 py-1 rounded border border-white/5 whitespace-nowrap"> {scene.startTime} - {scene.endTime} </div>
                                                     <div className="flex items-center gap-2 flex-1 min-w-[140px] max-w-[200px]" onClick={(e)=>e.stopPropagation()}> <Clock size={12} className="text-gray-600"/> <input type="range" min="1" max="30" step="0.5" value={scene.duration || 4} onChange={(e) => updateDuration(idx, parseFloat(e.target.value))} className="w-full h-1.5 bg-gray-700 rounded-lg appearance-none cursor-pointer accent-blue-500" title="Duration"/> <span className="text-xs font-bold text-blue-400 w-12 text-right">{scene.duration}s</span> </div>
                                                     {scene.cameraMovement && scene.cameraMovement !== 'none' && (
                                                         <span className="text-[9px] font-bold bg-cyan-900/40 text-cyan-300 px-2 py-0.5 rounded border border-cyan-500/30 flex items-center gap-1 shrink-0">
@@ -12353,12 +12702,8 @@ Example:
                                   key={scene.id || idx}
                                   onClick={() => {
                                       setShowSceneNavigator(false);
-                                      const el = document.getElementById(`scene-card-${idx}`);
-                                      if (el) {
-                                          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                                          el.classList.add('ring-2', 'ring-blue-400');
-                                          setTimeout(() => el.classList.remove('ring-2', 'ring-blue-400'), 2000);
-                                      }
+                                      setCurrentPlaybackIndex(idx);
+                                      scrollToSceneCard(idx, true);
                                   }}
                                   className="p-3 bg-[#181818] hover:bg-[#222] border border-white/5 hover:border-blue-500/40 rounded-xl cursor-pointer transition-all flex items-center gap-4 group"
                               >

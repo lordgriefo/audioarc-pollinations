@@ -20,9 +20,9 @@ export interface AudioArcBeat {
 }
 
 export interface ClientBeatsOptions {
-  minSceneDuration?: number;    // Default: 4.0s
+  minSceneDuration?: number;    // Default: 5.0s
   maxSceneDuration?: number;    // Default: 10.0s
-  targetSceneDuration?: number; // Default: 6.0s
+  targetSceneDuration?: number; // Default: 7.0s
   sensitivity?: number;         // 0 to 100, default: 50
 }
 
@@ -95,8 +95,8 @@ export function extractCleanLyricLines(lyricsText: string): { group: string; lin
 
 /**
  * Generates client-side timed scene beats from Web Audio metrics and lyrics.
- * Slices the audio into scenes between 4.0 and 10.0 seconds, snapped to musical
- * beat peaks and drops, and aligns lyrics intelligently.
+ * Slices the audio into scenes strictly between 5.0 and 10.0 seconds (by default),
+ * snapped to musical beat peaks and drops, with clean contiguous musical sections.
  */
 export function generateClientSideBeats(
   audioDuration: number,
@@ -105,11 +105,11 @@ export function generateClientSideBeats(
   lyricsText: string = '',
   options: ClientBeatsOptions = {}
 ): AudioArcBeat[] {
-  const exactDuration = Math.max(4, Math.floor(audioDuration || 60));
-  const minDur = options.minSceneDuration ?? 4.0;
-  const maxDur = options.maxSceneDuration ?? 10.0;
-  // 1. Determine target scene duration
-  const targetDur = options.targetSceneDuration ?? 6.0;
+  const exactDuration = Math.max(4, Math.round((audioDuration || 60) * 10) / 10);
+  const minDur = Math.min(options.minSceneDuration ?? 5.0, exactDuration);
+  const maxDur = Math.max(minDur, options.maxSceneDuration ?? 10.0);
+  // 1. Determine target scene duration (7.0s default -> ~34 scenes for a 4-minute song)
+  const targetDur = Math.max(minDur, Math.min(maxDur, options.targetSceneDuration ?? 7.0));
 
   // 2. Collect beat drops and high-energy transients
   const dropsToUse = (detectedDrops.length > 0)
@@ -125,18 +125,33 @@ export function generateClientSideBeats(
   const cutPoints: number[] = [0];
   let currentTime = 0;
 
-  while (currentTime < exactDuration - minDur) {
+  while (currentTime < exactDuration) {
+    const remaining = Math.round((exactDuration - currentTime) * 10) / 10;
+
+    // If what's left already fits nicely in one scene [minDur, maxDur], finish cleanly
+    if (remaining <= maxDur) {
+      break;
+    }
+
+    // If what's left is between maxDur and 2*maxDur, split evenly into 2 balanced scenes
+    if (remaining <= maxDur * 1.65 && remaining >= minDur * 2) {
+      const midCut = Math.round((currentTime + remaining / 2) * 10) / 10;
+      cutPoints.push(midCut);
+      currentTime = midCut;
+      break;
+    }
+
     const idealNext = currentTime + targetDur;
 
-    // Search for a candidate beat peak or drop near idealNext (within +/- 2.5s)
+    // Search for a candidate beat peak or drop near idealNext (within +/- 2.0s)
     let bestPeak: AudioBeatDrop | null = null;
     let bestDist = Infinity;
 
     for (const drop of dropsToUse) {
       const dist = Math.abs(drop.time - idealNext);
       const sceneLength = drop.time - currentTime;
-      if (sceneLength >= minDur && sceneLength <= maxDur && dist <= 2.5) {
-        // Favor major drops and higher prominence
+      const leftover = exactDuration - drop.time;
+      if (sceneLength >= minDur && sceneLength <= maxDur && leftover >= minDur && dist <= 2.0) {
         const weight = drop.isDrop ? 0.5 : 1.0;
         const score = dist * weight;
         if (score < bestDist) {
@@ -147,14 +162,18 @@ export function generateClientSideBeats(
     }
 
     let nextCut = bestPeak ? Math.round(bestPeak.time * 10) / 10 : Math.round(idealNext * 10) / 10;
-    
-    // Ensure duration constraints
-    if (nextCut - currentTime < minDur) nextCut = currentTime + minDur;
-    if (nextCut - currentTime > maxDur) nextCut = currentTime + maxDur;
-    if (nextCut >= exactDuration) break;
 
-    // If remaining time after this cut is less than minDur, merge with end
+    // Ensure duration constraints
+    if (nextCut - currentTime < minDur) nextCut = Math.round((currentTime + minDur) * 10) / 10;
+    if (nextCut - currentTime > maxDur) nextCut = Math.round((currentTime + maxDur) * 10) / 10;
+
+    // Prevent tiny trailing sliver (< minDur) at the end of the track
     if (exactDuration - nextCut < minDur) {
+      const halfLeft = Math.round((currentTime + (exactDuration - currentTime) / 2) * 10) / 10;
+      if (halfLeft - currentTime >= minDur && exactDuration - halfLeft >= minDur) {
+        cutPoints.push(halfLeft);
+        currentTime = halfLeft;
+      }
       break;
     }
 
@@ -180,77 +199,93 @@ export function generateClientSideBeats(
   const diff = Math.round((exactDuration - total) * 10) / 10;
   if (diff !== 0 && rawScenes.length > 0) {
     const last = rawScenes[rawScenes.length - 1];
-    last.duration = Math.max(minDur, Math.round((last.duration + diff) * 10) / 10);
+    last.duration = Math.max(1, Math.round((last.duration + diff) * 10) / 10);
     last.end = exactDuration;
   }
 
-  // 6. Align lyrics to the generated scenes
+  // 6. Align lyrics and assign clean CONTIGUOUS musical section names
   const lyricLines = extractCleanLyricLines(lyricsText);
+  const hasExplicitLyricHeaders = parseLyricSections(lyricsText).some(
+    s => s.group && s.group !== 'Verse'
+  );
   const totalScenes = rawScenes.length;
   const beats: AudioArcBeat[] = [];
 
   for (let i = 0; i < totalScenes; i++) {
     const scene = rawScenes[i];
     const progress = (scene.start + scene.duration / 2) / exactDuration;
+    const hasDrop = dropsToUse.some(d => d.isDrop && d.time >= scene.start && d.time <= scene.end);
 
-    // Determine musical section naming
-    let sectionName = 'Scene ' + (i + 1);
-    let energyLevel: 'low' | 'medium' | 'high' | 'peak' = 'medium';
+    // Assign contiguous chronological musical sections (never alternating i % 2 or fragmenting groups!)
+    let sectionName = 'Main Sequence';
+    let energyLevel: 'low' | 'medium' | 'high' | 'peak' = hasDrop ? 'peak' : 'medium';
 
-    if (progress < 0.12) {
-      sectionName = 'Intro';
-      energyLevel = 'low';
-    } else if (progress > 0.88) {
-      sectionName = 'Outro';
-      energyLevel = 'low';
+    if (exactDuration < 45) {
+      if (progress < 0.2) {
+        sectionName = 'Intro';
+        energyLevel = hasDrop ? 'high' : 'low';
+      } else if (progress < 0.78) {
+        sectionName = 'Main Sequence';
+        energyLevel = hasDrop ? 'peak' : 'high';
+      } else {
+        sectionName = 'Outro';
+        energyLevel = 'low';
+      }
     } else {
-      // Check if this scene overlaps a major drop
-      const hasDrop = dropsToUse.some(d => d.isDrop && d.time >= scene.start && d.time <= scene.end);
-      if (hasDrop) {
-        sectionName = 'Drop / Climax';
-        energyLevel = 'peak';
-      } else if (progress > 0.35 && progress < 0.60) {
-        sectionName = (i % 2 === 0) ? 'Chorus' : 'Verse 2';
-        energyLevel = 'high';
-      } else if (progress >= 0.60 && progress <= 0.75) {
+      if (progress < 0.10) {
+        sectionName = 'Intro';
+        energyLevel = 'low';
+      } else if (progress < 0.27) {
+        sectionName = 'Verse 1';
+        energyLevel = hasDrop ? 'high' : 'medium';
+      } else if (progress < 0.44) {
+        sectionName = 'Chorus 1';
+        energyLevel = hasDrop ? 'peak' : 'high';
+      } else if (progress < 0.61) {
+        sectionName = 'Verse 2';
+        energyLevel = hasDrop ? 'high' : 'medium';
+      } else if (progress < 0.73) {
         sectionName = 'Bridge / Buildup';
         energyLevel = 'high';
+      } else if (progress < 0.89) {
+        sectionName = 'Drop / Climax';
+        energyLevel = 'peak';
       } else {
-        sectionName = 'Verse ' + (Math.floor(progress * 3) + 1);
-        energyLevel = 'medium';
+        sectionName = 'Outro';
+        energyLevel = 'low';
       }
     }
 
     // Assign lyric lines
     let sceneLyric = '';
     if (lyricLines.length > 0) {
-      // Map lyric lines proportionally across scenes
       const linesPerScene = lyricLines.length / totalScenes;
       const startIdx = Math.floor(i * linesPerScene);
       const endIdx = Math.min(lyricLines.length, Math.floor((i + 1) * linesPerScene));
       const slice = lyricLines.slice(startIdx, Math.max(startIdx + 1, endIdx));
 
       sceneLyric = slice.map(s => s.line).join(' | ');
-      if (slice[0] && slice[0].group && slice[0].group !== 'Verse') {
+      if (hasExplicitLyricHeaders && slice[0] && slice[0].group && slice[0].group !== 'Verse') {
         sectionName = slice[0].group;
       }
     } else {
-      // Dynamic musical beat description if no lyrics
       const descriptions: Record<string, string> = {
         'Intro': 'Atmospheric opening with ambient texture and subtle instrumentation buildup.',
-        'Verse 1': 'Rhythmic bassline establishes the groove with intimate character focus.',
-        'Verse 2': 'Driving percussion and intensifying motion as momentum builds.',
-        'Chorus': 'Explosive melodic hook with dynamic cinematic camera sweeps.',
-        'Drop / Climax': 'Maximum sonic surge and percussive release with kinetic visual cuts.',
-        'Bridge / Buildup': 'Harmonic tension builds with dramatic lighting and suspenseful pacing.',
+        'Verse 1': 'Rhythmic groove establishes the visual mood with intimate subject focus.',
+        'Chorus 1': 'Melodic hook blooms with dynamic cinematic camera sweeps and rising energy.',
+        'Verse 2': 'Driving percussion and evolving visual storytelling as momentum builds.',
+        'Bridge / Buildup': 'Harmonic tension rises with dramatic lighting shifts and suspenseful pacing.',
+        'Drop / Climax': 'Maximum sonic surge and percussive release with kinetic high-energy visuals.',
+        'Main Sequence': 'Rhythmic visual progression synced tightly to the core musical pulse.',
         'Outro': 'Decelerating tempo with lingering atmospheric visuals fading out.'
       };
       sceneLyric = descriptions[sectionName] || `Musical passage with ${energyLevel} energy.`;
     }
 
+    const dropTag = hasDrop ? ' [Beat Peak]' : '';
     beats.push({
       lyric: sceneLyric,
-      beat: `Scene ${i + 1} (${formatTimeSeconds(scene.start)} - ${formatTimeSeconds(scene.end)}): ${sectionName}`,
+      beat: `Scene ${i + 1} (${formatTimeSeconds(scene.start)} - ${formatTimeSeconds(scene.end)}): ${sectionName}${dropTag}`,
       duration: scene.duration,
       groupName: sectionName,
       startTime: formatTimeSeconds(scene.start),
@@ -260,6 +295,145 @@ export function generateClientSideBeats(
   }
 
   return beats;
+}
+
+/**
+ * Guarantees that any beat sheet (whether from Gemini, Pollinations, OpenAI, or local LLM)
+ * spans the full `audioDuration` with scenes strictly paced between 5–10 seconds each.
+ * If an LLM returns too few high-level scenes (e.g., 8 scenes for a 4-minute song),
+ * this cleanly subdivides long beats into multi-shot visual continuations and normalizes durations.
+ */
+export function ensureTimedBeatsForDuration<
+  T extends { lyric?: string; beat?: string; duration?: number; groupName?: string }
+>(
+  rawBeats: T[],
+  audioDuration: number,
+  options: { minSceneDuration?: number; maxSceneDuration?: number; targetSceneDuration?: number } = {}
+): (T & { lyric: string; duration: number; groupName: string })[] {
+  const exactDuration = Math.max(4, Math.round(audioDuration * 10) / 10);
+  const minDur = Math.min(options.minSceneDuration ?? 5.0, exactDuration);
+  const maxDur = Math.max(minDur, options.maxSceneDuration ?? 10.0);
+  const targetDur = Math.max(minDur, Math.min(maxDur, options.targetSceneDuration ?? 7.5));
+
+  const minScenes = Math.max(1, Math.ceil(exactDuration / maxDur));
+  const targetScenes = Math.max(minScenes, Math.round(exactDuration / targetDur));
+
+  const sourceBeats = (rawBeats || []).filter(b => b && typeof b === 'object');
+  if (sourceBeats.length === 0) return [];
+
+  // Normalize initial weights from duration (or default equal weight)
+  const weights = sourceBeats.map(b => {
+    const d = Number(b.duration);
+    return Number.isFinite(d) && d > 0 ? d : 1;
+  });
+  const totalWeight = weights.reduce((a, b) => a + b, 0) || sourceBeats.length;
+
+  let expanded: (T & { lyric: string; duration: number; groupName: string })[] = [];
+
+  if (sourceBeats.length < minScenes) {
+    // Subdivide each beat proportionally so total scenes >= targetScenes and every scene is 5–10s
+    const allocations = weights.map(w => Math.max(1, Math.round((w / totalWeight) * targetScenes)));
+    // Adjust allocation sum to hit at least minScenes (aiming for targetScenes)
+    let allocSum = allocations.reduce((a, b) => a + b, 0);
+    while (allocSum < minScenes) {
+      // Add a sub-shot to the beat with the largest duration-per-shot ratio
+      let bestIdx = 0;
+      let bestRatio = -1;
+      for (let i = 0; i < allocations.length; i++) {
+        const ratio = weights[i] / allocations[i];
+        if (ratio > bestRatio) {
+          bestRatio = ratio;
+          bestIdx = i;
+        }
+      }
+      allocations[bestIdx]++;
+      allocSum++;
+    }
+
+    const shotVariations = [
+      'Establishing angle & atmosphere',
+      'Closer emotional perspective & motion',
+      'Dynamic camera shift & environmental detail',
+      'Cinematic reaction & lighting build',
+      'Kinetic visual progression & transition'
+    ];
+
+    sourceBeats.forEach((b, beatIdx) => {
+      const parts = allocations[beatIdx];
+      const baseLyric = (b.lyric || b.beat || `Scene ${beatIdx + 1}`).trim();
+      const baseGroup = (b.groupName || '').trim() || `Section ${beatIdx + 1}`;
+
+      // Split multi-line/comma lyrics across sub-shots when possible
+      const splitChunks = baseLyric
+        .split(/\n|\s*\|\s*|(?<=[.!?])\s+/)
+        .map(s => s.trim())
+        .filter(Boolean);
+
+      for (let p = 0; p < parts; p++) {
+        let partLyric = baseLyric;
+        if (splitChunks.length >= parts) {
+          const start = Math.floor((p * splitChunks.length) / parts);
+          const end = Math.floor(((p + 1) * splitChunks.length) / parts);
+          partLyric = splitChunks.slice(start, Math.max(start + 1, end)).join(' / ');
+        } else if (parts > 1 && p > 0) {
+          partLyric = `${baseLyric} (Shot ${p + 1}/${parts})`;
+        }
+
+        const baseBeatAction = b.beat ? b.beat.trim() : baseLyric;
+        const variationHint = shotVariations[p % shotVariations.length];
+
+        expanded.push({
+          ...b,
+          lyric: partLyric,
+          beat: parts > 1 ? `${baseBeatAction} — ${variationHint}` : baseBeatAction,
+          duration: targetDur,
+          groupName: baseGroup
+        });
+      }
+    });
+  } else {
+    expanded = sourceBeats.map((b, idx) => ({
+      ...b,
+      lyric: (b.lyric || b.beat || `Scene ${idx + 1}`).trim(),
+      duration: Number.isFinite(Number(b.duration)) && Number(b.duration) > 0 ? Number(b.duration) : targetDur,
+      groupName: (b.groupName || '').trim() || `Section ${Math.floor(idx / 4) + 1}`
+    }));
+  }
+
+  // Scale & clamp durations so every scene stays cleanly in [minDur, maxDur] and sums to exactDuration
+  const sumBefore = expanded.reduce((acc, s) => acc + s.duration, 0) || expanded.length;
+  const scale = exactDuration / sumBefore;
+  expanded.forEach(s => {
+    const scaled = Math.round(s.duration * scale * 10) / 10;
+    s.duration = Math.max(minDur, Math.min(maxDur, scaled));
+  });
+
+  // Distribute any rounding/clamping drift gently across scenes while respecting [minDur, maxDur]
+  let currentSum = Math.round(expanded.reduce((acc, s) => acc + s.duration, 0) * 10) / 10;
+  let drift = Math.round((exactDuration - currentSum) * 10) / 10;
+  let guard = 0;
+  while (Math.abs(drift) >= 0.1 && guard < 200) {
+    guard++;
+    const step = drift > 0 ? 0.1 : -0.1;
+    let changed = false;
+    for (let i = 0; i < expanded.length && Math.abs(drift) >= 0.09; i++) {
+      const nextDur = Math.round((expanded[i].duration + step) * 10) / 10;
+      if (nextDur >= minDur && nextDur <= maxDur) {
+        expanded[i].duration = nextDur;
+        drift = Math.round((drift - step) * 10) / 10;
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+
+  // Final sub-second adjustment on last scene if anything tiny remains
+  if (Math.abs(drift) >= 0.1 && expanded.length > 0) {
+    const last = expanded[expanded.length - 1];
+    last.duration = Math.max(1, Math.round((last.duration + drift) * 10) / 10);
+  }
+
+  return expanded;
 }
 
 /**
