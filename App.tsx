@@ -173,6 +173,7 @@ export interface ScenePrompt {
   videoPrompts: string[]; // [Subtle, Dynamic, Stylistic]
   soraPrompt: string;
   duration: number;
+  durationSec?: number;
   startTime?: string;
   endTime?: string;
   generatedImage?: string;
@@ -283,6 +284,45 @@ const VIDEO_LOADING_MESSAGES = [
     "Finalizing the edit...",
 ];
 
+
+const SCENE_DURATION_PRESETS = [5, 8, 10, 15, 30] as const;
+
+const clampSceneDurationSec = (value: number): number => {
+  if (!Number.isFinite(value)) return 10;
+  return Math.max(1, Math.min(120, Math.round(value)));
+};
+
+const getSceneDurationPacingGuidance = (durationSec: number): { tier: string; promptRule: string } => {
+  const sec = clampSceneDurationSec(durationSec);
+  if (sec <= 5) {
+    return {
+      tier: 'Single beat',
+      promptRule: `Ultra-focused single visual beat (${sec}s clip): design ONE clear subject action and ONE clean camera move (e.g., slow push-in or subtle pan) with zero mid-clip scene cuts.`,
+    };
+  }
+  if (sec <= 8) {
+    return {
+      tier: 'Focused beat',
+      promptRule: `Focused visual beat (${sec}s clip): center on one primary physical or emotional action with a single deliberate camera movement and brief atmospheric hold.`,
+    };
+  }
+  if (sec <= 14) {
+    return {
+      tier: 'Standard clip',
+      promptRule: `Standard cinematic clip (${sec}s): open with a clear framing/action and evolve smoothly into a subtle reaction, environmental shift, or camera reveal.`,
+    };
+  }
+  if (sec <= 30) {
+    return {
+      tier: 'Multi-beat arc',
+      promptRule: `Multi-beat progression (${sec}s clip): choreograph a 2-to-3 beat mini-arc inside the shot (establishing frame -> evolving character action or interaction -> closing camera reveal/settle) with continuous camera choreography.`,
+    };
+  }
+  return {
+    tier: 'Long take',
+    promptRule: `Extended continuous sequence (${sec}s oner/long take): structure a flowing multi-stage progression with sustained blocking, shifting lighting/environment cues, and continuous tracking or Steadicam camera movement.`,
+  };
+};
 
 // --- Utilities ---
 const normalizeKeys = (obj: any): any => {
@@ -936,6 +976,24 @@ export const App: React.FC = () => {
   const [aiEditorLoading, setAiEditorLoading] = useState(false);
   const [imageIntegrationLevel, setImageIntegrationLevel] = useState<'low' | 'balanced' | 'high'>('balanced');
   const [sceneSplitThreshold, setSceneSplitThreshold] = useState<number>(50);
+  const [sceneDurationSec, setSceneDurationSec] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('audioarc_scene_duration_sec'));
+    return Number.isFinite(saved) && saved >= 1 && saved <= 120 ? Math.round(saved) : 8;
+  });
+  const [sceneDurationDraft, setSceneDurationDraft] = useState<string>(() => {
+    const saved = Number(localStorage.getItem('audioarc_scene_duration_sec'));
+    return String(Number.isFinite(saved) && saved >= 1 && saved <= 120 ? Math.round(saved) : 8);
+  });
+  const [targetMinSceneDuration, setTargetMinSceneDuration] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('audioarc_min_scene_duration'));
+    return Number.isFinite(saved) && saved >= 1 && saved <= 120 ? Math.round(saved) : 5;
+  });
+  const applySceneDurationSec = (nextVal: number) => {
+    const clamped = clampSceneDurationSec(nextVal);
+    setSceneDurationSec(clamped);
+    setSceneDurationDraft(String(clamped));
+    setTargetMinSceneDuration(Math.max(1, Math.min(clamped, Math.round(clamped * 0.6))));
+  };
   const [showBulkActionMenu, setShowBulkActionMenu] = useState<'camera' | 'transition' | null>(null);
   const [videoPromptModalSceneIndex, setVideoPromptModalSceneIndex] = useState<number | null>(null);
   const [showBatchVideoPromptModal, setShowBatchVideoPromptModal] = useState<boolean>(false);
@@ -1300,6 +1358,8 @@ export const App: React.FC = () => {
   useDebouncedStorage('audioarc_storyboard', storyboard, 1000, true); // Save storyboard with longer delay and IDB
   useDebouncedStorage('audioarc_audio_intensity', audioIntensityData, 1000, true);
   useDebouncedStorage('audioarc_scene_split_threshold', sceneSplitThreshold);
+  useDebouncedStorage('audioarc_scene_duration_sec', sceneDurationSec);
+  useDebouncedStorage('audioarc_min_scene_duration', targetMinSceneDuration);
   
   const ollamaConfig = { url: ollamaUrl, model: ollamaModel, provider, localProvider };
   useDebouncedStorage('audioarc_ollama_config', ollamaConfig);
@@ -2084,27 +2144,33 @@ export const App: React.FC = () => {
       const style = VISUAL_STYLES.find(s => s.id === selectedStyleId) || VISUAL_STYLES[0];
       const influenceList = getInfluenceDescriptions(selectedInfluences, customInfluences);
       const referenceContext = visualRefs.length > 0 ? `${visualRefs.map((r, i) => `CHARACTER ${i + 1}: "${r.name}" - Appearance: ${r.description}`).join('\n')}` : "";
+      const targetClipSec = clampSceneDurationSec(sceneDurationSec);
+      const pacingGuidance = getSceneDurationPacingGuidance(targetClipSec);
+      const minDur = Math.max(1, Math.min(targetMinSceneDuration, targetClipSec));
+      const maxDur = Math.max(minDur, targetClipSec);
       const durationContext = audioDuration > 0
         ? (() => {
             const exactDur = Math.round(audioDuration);
-            const minScenes = Math.max(1, Math.ceil(exactDur / 10));
-            const maxScenes = Math.max(minScenes, Math.floor(exactDur / 5));
-            const targetScenes = Math.max(minScenes, Math.min(maxScenes, Math.round(exactDur / 7.5)));
-            return `Total Audio Duration: ${exactDur} seconds (${formatTime(exactDur)}). CRITICAL PACING REQUIREMENT: Every scene MUST be 5 to 10 seconds long, so you MUST output between ${minScenes} and ${maxScenes} scenes (target ~${targetScenes} scenes) spanning the ENTIRE song from 0:00 to ${formatTime(exactDur)}. Group contiguous scenes into logical song sections (Intro, Verse 1, Chorus 1, Verse 2, Bridge, Drop / Climax, Outro) without fragmenting single scenes.`;
+            const minScenes = Math.max(1, Math.ceil(exactDur / maxDur));
+            const maxScenes = Math.max(minScenes, Math.floor(exactDur / minDur));
+            const targetScenes = Math.max(minScenes, Math.min(maxScenes, Math.round(exactDur / targetClipSec)));
+            return `Total Audio Duration: ${exactDur} seconds (${formatTime(exactDur)}). CRITICAL PACING REQUIREMENT: Target ~${targetClipSec}s per scene (strictly ${minDur}–${maxDur}s, NEVER exceed ${maxDur}s), outputting roughly ${targetScenes} scenes (range ${minScenes}–${maxScenes}) spanning the ENTIRE song from 0:00 to ${formatTime(exactDur)}. Group contiguous scenes into logical song sections (Intro, Verse 1, Chorus 1, Verse 2, Bridge, Drop / Climax, Outro) without fragmenting single scenes.`;
           })()
-        : `Pacing Guideline: Each scene should be 5 to 10 seconds long. Group contiguous scenes into logical song sections (Intro, Verse 1, Chorus 1, Verse 2, Bridge, Drop / Climax, Outro).`;
+        : `Pacing Guideline: Target ~${targetClipSec}s per scene (strictly ${minDur}–${maxDur}s). Group contiguous scenes into logical song sections (Intro, Verse 1, Chorus 1, Verse 2, Bridge, Drop / Climax, Outro).`;
       const thresholdContext = `Scene Splitting Sensitivity (0-100, higher means more sensitive to rhythmic changes): ${sceneSplitThreshold}`;
   
       setProgress('Breaking down the script...');
       const beatSheetOutputInstruction = provider === 'gemini'
-        ? `Output ONLY a valid JSON array of objects with keys: "lyric", "beat" (a one-sentence action), "duration" (number between 5 and 10), and "groupName". Ensure the JSON is clean and complete.`
-        : `Output ONLY a valid JSON object of the form {"scenes": [ ... ]} where each item in "scenes" has keys: "lyric", "beat" (a one-sentence action), "duration" (number between 5 and 10), and "groupName". Ensure the JSON is clean and complete.`;
+        ? `Output ONLY a valid JSON array of objects with keys: "lyric", "beat" (a one-sentence action), "duration" (number targeting ${targetClipSec}, between ${minDur} and ${maxDur}), and "groupName". Ensure the JSON is clean and complete.`
+        : `Output ONLY a valid JSON object of the form {"scenes": [ ... ]} where each item in "scenes" has keys: "lyric", "beat" (a one-sentence action), "duration" (number targeting ${targetClipSec}, between ${minDur} and ${maxDur}), and "groupName". Ensure the JSON is clean and complete.`;
 
       const beatSheetPrompt = `Analyze these lyrics and narrative to create a complete, properly paced beat sheet covering the entire song.
 Lyrics:
 ${lyrics}
 Narrative: ${narrative}
 ${durationContext}
+TARGET SCENE DURATION: ${targetClipSec} seconds (${pacingGuidance.tier}).
+PACING & ACTION DENSITY: ${pacingGuidance.promptRule}
 ${thresholdContext}
 ${beatSheetOutputInstruction}`;
   
@@ -2131,17 +2197,17 @@ ${beatSheetOutputInstruction}`;
           throw new Error("The AI failed to break down your script into scenes. Try simplifying your lyrics or narrative.");
       }
 
-      // Guarantee full-song 5–10s pacing whenever an audio track is loaded
+      // Guarantee full-song pacing honoring the user's selected Scene Duration preset/custom seconds
       if (audioDuration > 0) {
           beats = ensureTimedBeatsForDuration(beats, audioDuration, {
-            minSceneDuration: 5.0,
-            maxSceneDuration: 10.0,
-            targetSceneDuration: 7.5
+            minSceneDuration: minDur,
+            maxSceneDuration: maxDur,
+            targetSceneDuration: targetClipSec
           });
       } else {
           beats = beats.map((b, idx) => ({
             ...b,
-            duration: Math.max(5, Math.min(10, Number(b.duration) || 7)),
+            duration: Math.max(minDur, Math.min(maxDur, Number(b.duration) || targetClipSec)),
             groupName: (b.groupName || '').trim() || `Section ${Math.floor(idx / 4) + 1}`
           }));
       }
@@ -2186,7 +2252,8 @@ Narrative: "${narrative}"
 CASTING:
 ${referenceContext ? referenceContext : "No specific character references provided."}
 
-SCENE LENGTH CONSTRAINT: Each scene MUST be between 5 and 10 seconds. Keep each beat's provided duration and groupName intact.
+TARGET SCENE DURATION: ${targetClipSec} seconds per clip (strictly within ${minDur}-${maxDur}s, NEVER exceed ${maxDur}s). Keep each beat's provided duration and groupName intact.
+CLIP PACING & CAMERA DENSITY: ${pacingGuidance.promptRule}
 
 **PROMPT GENERATION RULES:**
 1.  **DESCRIPTION:** A concise, one-sentence summary of the visual beat.
@@ -2238,7 +2305,7 @@ IMPORTANT: Respond with ONLY valid, complete JSON. Do not include any other text
                 const parsedDur = Number(detail?.duration);
                 const resolvedDuration = audioDuration > 0 && originalBeat.duration
                   ? originalBeat.duration
-                  : (Number.isFinite(parsedDur) && parsedDur >= 5 && parsedDur <= 10 ? parsedDur : (originalBeat.duration || 7));
+                  : (Number.isFinite(parsedDur) && parsedDur >= minDur && parsedDur <= maxDur ? parsedDur : (originalBeat.duration || targetClipSec));
                 const resolvedVideoPrompts = (Array.isArray(detail?.videoPrompts) && detail.videoPrompts.length > 0)
                   ? detail.videoPrompts
                   : [
@@ -2375,25 +2442,34 @@ IMPORTANT: Respond with ONLY valid, complete JSON. Do not include any other text
         const influenceList = getInfluenceDescriptions(selectedInfluences, customInfluences);
         const referenceContext = visualRefs.length > 0 ? `CASTING DIRECTIVE:\nMain Characters:\n${visualRefs.map((r, i) => `CHARACTER ${i+1}: "${r.name}" - Appearance: ${r.description}`).join('\n')}\n` : "";
 
-        const exactDuration = Math.max(4, Math.floor(resolvedDuration));
+        const exactDuration = Math.max(1, Math.floor(resolvedDuration));
+        const targetClipSec = clampSceneDurationSec(sceneDurationSec);
+        const pacingGuidance = getSceneDurationPacingGuidance(targetClipSec);
+        const minDur = Math.max(1, Math.min(targetMinSceneDuration, targetClipSec));
+        const maxDur = Math.max(minDur, targetClipSec);
+        const targetSceneCount = Math.max(1, Math.round(exactDuration / targetClipSec));
+        const minExpectedScenes = Math.max(1, Math.ceil(exactDuration / maxDur));
+        const maxExpectedScenes = Math.max(minExpectedScenes, Math.floor(exactDuration / minDur));
         
         // --- STEP 1: Audio Breakdown ---
         setProgress('Listening and analyzing rhythm & lyrics...');
         const breakdownPrompt = {
             parts: [
                 { inlineData: { mimeType: audioMimeType, data: base64 } },
-                { text: `Listen carefully to this audio track (total duration: ${exactDuration} seconds). Transcribe the vocals/lyrics and divide the full ${exactDuration}-second track into timed music video scenes from start to finish.` }
+                { text: `Listen carefully to this audio track (total duration: ${exactDuration} seconds). Transcribe the vocals/lyrics and divide the full ${exactDuration}-second track into approximately ${targetSceneCount} timed music video scenes (range ${minExpectedScenes}-${maxExpectedScenes}) targeting ~${targetClipSec} seconds per scene, keeping EVERY scene strictly between ${minDur} and ${maxDur} seconds.` }
             ]
         };
-        const breakdownSystemInstruction = `You are a music video script supervisor. Listen to this audio and break it down into timed scenes.
+        const breakdownSystemInstruction = `You are a music video script supervisor. Listen to this audio and break it down into timed scenes optimized for ${targetClipSec}-second AI video clips.
         
-GOAL: The sum of all 'duration' values MUST equal approximately ${exactDuration} seconds. Never return an empty array.
-CONSTRAINT: Individual scene durations must be between 4 and 10 seconds. Break longer lyrical or instrumental passages into multiple shots. If a section is instrumental, label lyric as "[Instrumental]".
+GOAL: The sum of all 'duration' values MUST equal approximately ${exactDuration} seconds, producing roughly ${targetSceneCount} scenes (within ${minExpectedScenes}-${maxExpectedScenes}). Never return an empty array.
+TARGET SCENE DURATION: ${targetClipSec} seconds (${pacingGuidance.tier}).
+PACING & ACTION DENSITY: ${pacingGuidance.promptRule}
+CONSTRAINT: Individual scene durations must be between ${minDur} and ${maxDur} seconds (NEVER exceed ${maxDur}s). Break longer lyrical or instrumental passages into multiple shots sized around ${targetClipSec}s. If a section is instrumental, label lyric as "[Instrumental]".
 
 TASKS:
 1. Transcribe lyrics for each scene.
 2. Identify instrumental sections (Intros, Outros, Breaks).
-3. Assign a logical duration (number of seconds) to each scene to span the full ${exactDuration} seconds.
+3. Assign a logical duration (${minDur}-${maxDur} seconds, targeting ~${targetClipSec}s) to each scene to span the full ${exactDuration} seconds.
 4. Group scenes by musical sections (e.g., Intro, Verse 1, Chorus, Bridge, Outro).
 
 OUTPUT: Return ONLY a valid JSON Array of objects with keys: "lyric" (string), "duration" (number), and "groupName" (string).`;
@@ -2488,9 +2564,9 @@ OUTPUT: Return ONLY a valid JSON Array of objects with keys: "lyric" (string), "
             dropsToUse,
             lyrics,
             {
-              minSceneDuration: 5.0,
-              maxSceneDuration: 10.0,
-              targetSceneDuration: 7.0,
+              minSceneDuration: minDur,
+              maxSceneDuration: maxDur,
+              targetSceneDuration: targetClipSec,
               sensitivity: snapSensitivity
             }
           );
@@ -2507,11 +2583,11 @@ OUTPUT: Return ONLY a valid JSON Array of objects with keys: "lyric" (string), "
           throw new Error("Could not extract scenes from this audio track. Try trimming or using a shorter MP3/WAV track, or paste lyrics manually.");
         }
         
-        // Guarantee full-song 5–10s pacing spanning exactDuration (prevents 8-scene under-segmentation)
+        // Guarantee full-song pacing honoring the user's selected Scene Duration preset/custom seconds
         beats = ensureTimedBeatsForDuration(beats, exactDuration, {
-          minSceneDuration: 5.0,
-          maxSceneDuration: 10.0,
-          targetSceneDuration: 7.0
+          minSceneDuration: minDur,
+          maxSceneDuration: maxDur,
+          targetSceneDuration: targetClipSec
         });
 
         const extractedLyrics = beats.map(s => `[${s.groupName || 'Scene'}] ${s.lyric}`).join('\n');
@@ -7939,6 +8015,102 @@ Example:
                 <div className="bg-[#121212] border border-white/10 rounded-xl p-4 shadow-lg shrink-0 flex flex-col justify-center">
                     <label className="text-xs font-bold text-gray-300 uppercase tracking-wider mb-3 flex items-center gap-2"><Clapperboard size={14} className="text-red-500"/> Director's Console</label>
                     <div className="flex flex-col gap-3 shrink-0">
+                        {/* Compact Scene Duration Selector (Quick-Tap Presets + Custom Seconds) */}
+                        <div className="bg-black/50 border border-white/10 rounded-xl p-2.5 space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                                <span className="text-[10px] font-bold uppercase tracking-wider text-gray-300 flex items-center gap-1.5">
+                                    <Clock size={12} className="text-amber-400" />
+                                    Scene Duration
+                                </span>
+                                <span
+                                    className="text-[10px] font-mono font-bold text-amber-300 bg-amber-950/50 border border-amber-500/30 px-1.5 py-0.5 rounded"
+                                    title={getSceneDurationPacingGuidance(sceneDurationSec).promptRule}
+                                >
+                                    {sceneDurationSec}s · {getSceneDurationPacingGuidance(sceneDurationSec).tier}
+                                </span>
+                            </div>
+
+                            <div className="grid grid-cols-5 gap-1">
+                                {SCENE_DURATION_PRESETS.map((sec) => {
+                                    const active = sceneDurationSec === sec;
+                                    return (
+                                        <button
+                                            key={sec}
+                                            type="button"
+                                            onClick={() => applySceneDurationSec(sec)}
+                                            className={`py-1 rounded-md text-[10px] font-mono font-bold transition-colors border ${
+                                                active
+                                                    ? 'bg-amber-600/30 border-amber-400/70 text-amber-200 shadow-sm'
+                                                    : 'bg-white/5 border-white/10 text-gray-400 hover:text-white hover:bg-white/10'
+                                            }`}
+                                        >
+                                            {sec}s
+                                        </button>
+                                    );
+                                })}
+                            </div>
+
+                            <div className="flex items-center gap-1.5">
+                                <label className="flex items-center justify-between gap-1.5 flex-1 bg-[#151518] border border-white/15 focus-within:border-amber-400/70 rounded-lg px-2 py-1">
+                                    <span className="text-[10px] text-gray-400 font-semibold whitespace-nowrap">Custom</span>
+                                    <div className="flex items-center gap-0.5">
+                                        <input
+                                            type="number"
+                                            min={1}
+                                            max={120}
+                                            step={1}
+                                            value={sceneDurationDraft}
+                                            onChange={(e) => {
+                                                const raw = e.target.value;
+                                                setSceneDurationDraft(raw);
+                                                const parsed = Number(raw);
+                                                if (raw !== '' && Number.isFinite(parsed) && parsed >= 1 && parsed <= 120) {
+                                                    const clamped = clampSceneDurationSec(parsed);
+                                                    setSceneDurationSec(clamped);
+                                                    setTargetMinSceneDuration(Math.max(1, Math.min(clamped, Math.round(clamped * 0.6))));
+                                                }
+                                            }}
+                                            onBlur={() => {
+                                                const parsed = Number(sceneDurationDraft);
+                                                applySceneDurationSec(sceneDurationDraft.trim() === '' || !Number.isFinite(parsed) ? 8 : parsed);
+                                            }}
+                                            className="w-11 bg-transparent text-right text-xs font-mono font-bold text-white outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                                            aria-label="Custom scene duration in seconds (1 to 120)"
+                                        />
+                                        <span className="text-[10px] font-mono text-gray-500">s</span>
+                                    </div>
+                                </label>
+
+                                <div className="flex items-center gap-1 bg-[#151518] border border-white/10 rounded-lg px-2 py-1" title="Minimum duration floor when pacing beats">
+                                    <span className="text-[10px] text-gray-500 font-semibold">Min</span>
+                                    <select
+                                        value={Math.min(targetMinSceneDuration, sceneDurationSec)}
+                                        onChange={(e) => {
+                                            const nextMin = Number(e.target.value);
+                                            setTargetMinSceneDuration(nextMin);
+                                            if (nextMin > sceneDurationSec) {
+                                                applySceneDurationSec(nextMin);
+                                            }
+                                        }}
+                                        className="bg-transparent text-[11px] font-mono font-bold text-gray-200 outline-none cursor-pointer"
+                                        aria-label="Minimum scene duration in seconds"
+                                    >
+                                        {[1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 30]
+                                            .filter(sec => sec <= sceneDurationSec)
+                                            .map(sec => (
+                                                <option key={sec} value={sec} className="bg-[#151518] text-white">{sec}s</option>
+                                            ))}
+                                    </select>
+                                </div>
+                            </div>
+
+                            {audioDuration > 0 && (
+                                <div className="text-[10px] text-gray-400 font-mono text-center pt-0.5">
+                                    Est. ~{Math.max(1, Math.round(audioDuration / sceneDurationSec))} scenes at {sceneDurationSec}s each for {formatTime(audioDuration)} track
+                                </div>
+                            )}
+                        </div>
+
                         <button onClick={handleAudioIntelligence} disabled={loading || !audioFile} className="w-full px-4 py-3 rounded-xl bg-[#1a1a1a] border border-white/10 hover:bg-white/5 text-gray-300 font-bold text-xs uppercase tracking-wide transition-all flex items-center justify-center gap-2 hover:text-white disabled:opacity-50 relative">
                             <Wand2 size={16} className="text-green-400"/>
                             Audio Intelligence
