@@ -95,25 +95,38 @@ export async function enhanceMotionPromptWithPollinations(
     userLines.push(`Emotional / Musical Cue: "${params.currentSceneLyric.trim()}"`);
   }
 
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: 'openai',
-      temperature: 0.7,
-      messages: [
-        { role: 'system', content: I2V_ENHANCER_SYSTEM_PROMPT },
-        { role: 'user', content: userLines.join('\n') },
-      ],
-    }),
-  });
+  const messages = [
+    { role: 'system', content: I2V_ENHANCER_SYSTEM_PROMPT },
+    { role: 'user', content: userLines.join('\n') },
+  ];
 
-  if (!response.ok) {
-    const rawErr = await response.text();
-    let msg = `Pollinations API error (${response.status}).`;
+  // Pollinations' `openai` alias routes to openai/gpt-5.4-nano which rejects custom `temperature` with HTTP 400.
+  // Omit `temperature` on `openai` and fall back to `tencent/hy4.1-flash` if `openai` fails.
+  const modelsToTry = ['openai', 'tencent/hy4.1-flash'];
+  let response: Response | null = null;
+  let rawErr = '';
+
+  for (const model of modelsToTry) {
+    const bodyObj: Record<string, any> = { model, messages };
+    if (model !== 'openai') bodyObj.temperature = 0.7;
+
+    response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(bodyObj),
+    });
+
+    if (response.ok) break;
+    rawErr = await response.text();
+    if (response.status === 401) break; // Invalid key won't succeed on another model
+  }
+
+  if (!response || !response.ok) {
+    const status = response?.status || 500;
+    let msg = `Pollinations API error (${status}).`;
     let code: string | undefined;
     let fixUrl: string | undefined;
 
@@ -124,14 +137,14 @@ export async function enhanceMotionPromptWithPollinations(
       if (errObj?.code) code = String(errObj.code);
       if (errObj?.fixUrl && typeof errObj.fixUrl === 'string') fixUrl = errObj.fixUrl;
     } catch {
-      if (rawErr.trim()) msg = `Pollinations API error (${response.status}): ${rawErr.slice(0, 220)}`;
+      if (rawErr.trim()) msg = `Pollinations API error (${status}): ${rawErr.slice(0, 220)}`;
     }
 
-    if (response.status === 401 || response.status === 403) {
-      msg = `Invalid or unauthorized Pollinations API key (${response.status}): ${msg}`;
+    if (status === 401 || status === 403) {
+      msg = `Invalid or unauthorized Pollinations API key (${status}): ${msg}`;
     }
 
-    throw new I2VEnhancerError(msg, { status: response.status, code, fixUrl });
+    throw new I2VEnhancerError(msg, { status, code, fixUrl });
   }
 
   const data = await response.json();
